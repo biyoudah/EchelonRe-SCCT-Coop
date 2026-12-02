@@ -36,10 +36,10 @@ def run_step(label, cmd):
 
 
 def has_reconstructed(map_name):
-    d = os.path.join(RECON_ROOT, map_name)
-    if not os.path.isdir(d):
-        return False
-    return any(fn.lower().endswith(".scl") for fn in os.listdir(d))
+    for sub in (os.path.join(RECON_ROOT, map_name), os.path.join(RECON_ROOT, map_name, "map_pkgs")):
+        if os.path.isdir(sub) and any(fn.lower().endswith(".scl") for fn in os.listdir(sub)):
+            return True
+    return False
 
 
 def sha256_file(path):
@@ -59,6 +59,8 @@ def main():
 
     py = sys.executable
     ordered_maps = []
+
+    run_step("build_scda_classes", [py, os.path.join(HERE, "build_scda_classes.py")])
 
     for map_name, info in meta.items():
         out_name = info["out_name"]
@@ -112,6 +114,14 @@ def main():
         zf.writestr(arc, data)
 
     with zipfile.ZipFile(ZIP_OUT, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        custom_dir = os.path.join(HERE, "custom_loading_screens")
+        if os.path.isdir(custom_dir):
+            for root, _, files in os.walk(custom_dir):
+                for fn in sorted(files):
+                    src = os.path.join(root, fn)
+                    rel = os.path.relpath(src, custom_dir).replace("\\", "/")
+                    add_file(zf, src, rel)
+
         for item in ordered_maps:
             map_name = item["map_name"]
             out_name = item["out_name"]
@@ -133,6 +143,10 @@ def main():
         override_int = os.path.join(HERE, "scda_override.int")
         if os.path.isfile(override_int):
             add_file(zf, override_int, "System/Localization/scda_override.int")
+
+        scda_classes_u = os.path.join(REPO_ROOT, "SCDA_Coop_Maps", "pack_staging", "System", "SCDA_Classes.u")
+        if os.path.isfile(scda_classes_u):
+            add_file(zf, scda_classes_u, "System/SCDA_Classes.u")
 
         for fn in sorted(os.listdir(AUDIO_STAGING)):
             src = os.path.join(AUDIO_STAGING, fn)
@@ -156,6 +170,7 @@ def main():
     check_files = [f"Data/Maps/{item['out_name']}.scl" for item in ordered_maps] + [
         "Data/Sounds/SCDA_MAPS.SM0",
         "System/Localization/scda_override.int",
+        "System/SCDA_Classes.u",
     ]
     content_manifest = {
         "packs": [

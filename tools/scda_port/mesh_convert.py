@@ -245,6 +245,138 @@ def emit_mesh_anim_pc(iver, ref_bones, moves, anims):
     return bytes(out)
 
 
+def merge_mesh_anims_pc(pkg, ma_exports, extra_pc_sources=None):
+    """Merge multiple UMeshAnimation exports into one deduplicated PC UMeshAnimation.
+
+    `ma_exports` are from `pkg` (XB or PC). Optional `extra_pc_sources` is a list
+    of `(src_pk, src_exp)` PC exports (e.g. retail CT `npc.ukx`) whose sequences
+    are interned into `pkg` and merged first so CT guard AI clip names resolve.
+    """
+    base_prop = None
+    base_iver = 0
+    base_bones = None
+    merged_moves = []
+    merged_anims = []
+    seen_names = set()
+
+    # First establish base_prop and base_bones from `pkg`'s first non-empty export.
+    parsed_local = []
+    for exp in ma_exports:
+        d = exp["data"]
+        if not d:
+            continue
+        pe = _prop_end_simple(pkg.names, d)
+        iver, ref_bones, moves, anims = parse_mesh_anim(d, pe, pkg.fv, pkg.lv, pkg.lv >= 127)
+        if not anims or not moves:
+            continue
+        if base_prop is None:
+            base_prop = d[:pe]
+            base_iver = iver
+            base_bones = ref_bones
+        if len(ref_bones) == len(base_bones):
+            parsed_local.append((moves, anims))
+
+    if base_prop is None:
+        return None, 0
+
+    if extra_pc_sources:
+        for src_pk, src_e in extra_pc_sources:
+            d = src_e["data"]
+            if not d:
+                continue
+            pe = _prop_end_simple(src_pk.names, d)
+            _iver, ref_bones, moves, anims = parse_mesh_anim(d, pe, src_pk.fv, src_pk.lv, False)
+            if not anims or not moves or len(ref_bones) != len(base_bones):
+                continue
+            for idx, anim in enumerate(anims):
+                if idx >= len(moves):
+                    break
+                nm_s = src_pk.name_str(anim[0])
+                nm_low = nm_s.lower()
+                if nm_low in seen_names:
+                    continue
+                seen_names.add(nm_low)
+                new_nm = pkg.ensure_name(nm_s, src_pk.names[anim[0]][1])
+                new_grps = [pkg.ensure_name(src_pk.name_str(g), src_pk.names[g][1]) for g in anim[1]]
+                # Drop src_pk AnimNotify object refs; keep timing/flags/tracks intact.
+                new_anim = (new_nm, new_grps, anim[2], anim[3], [], anim[5], anim[6], anim[7])
+                merged_anims.append(new_anim)
+                merged_moves.append(moves[idx])
+
+    for moves, anims in parsed_local:
+        for idx, anim in enumerate(anims):
+            if idx >= len(moves):
+                break
+            nm_low = pkg.name_str(anim[0]).lower()
+            if nm_low in seen_names:
+                continue
+            seen_names.add(nm_low)
+            merged_anims.append(anim)
+            merged_moves.append(moves[idx])
+
+    return base_prop + emit_mesh_anim_pc(base_iver, base_bones, merged_moves, merged_anims), len(merged_anims)
+
+
+def import_mesh_anim_pc(dst_pkg, src_pk, src_exp):
+    """Copy one PC MeshAnimation into dst_pkg as a standalone export body.
+
+    Sequence and bone names are interned into dst_pkg. AnimNotify object refs
+    point at src_pk and are dropped; timing, groups, and tracks are kept.
+    The property header is a single None, matching the merged npc sets.
+    """
+    d = src_exp.get("data") or b""
+    if not d:
+        return None
+    pe = _prop_end_simple(src_pk.names, d)
+    iver, ref_bones, moves, anims = parse_mesh_anim(d, pe, src_pk.fv, src_pk.lv, False)
+    if not anims or not moves:
+        return None
+    new_bones = []
+    for bnm, flags, p_idx in ref_bones:
+        flags_nm = src_pk.names[bnm][1] if 0 <= bnm < len(src_pk.names) else 0x00070010
+        new_bones.append((dst_pkg.ensure_name(src_pk.name_str(bnm), flags_nm), flags, p_idx))
+    new_anims = []
+    for anim in anims:
+        nm_flags = src_pk.names[anim[0]][1] if 0 <= anim[0] < len(src_pk.names) else 0x00070010
+        new_nm = dst_pkg.ensure_name(src_pk.name_str(anim[0]), nm_flags)
+        new_grps = []
+        for g in anim[1]:
+            g_flags = src_pk.names[g][1] if 0 <= g < len(src_pk.names) else 0x00070010
+            new_grps.append(dst_pkg.ensure_name(src_pk.name_str(g), g_flags))
+        new_anims.append((new_nm, new_grps, anim[2], anim[3], [], anim[5], anim[6], anim[7]))
+    return b"\x00" + emit_mesh_anim_pc(iver, new_bones, moves, new_anims)
+
+
+def _prop_end_simple(names, data):
+    p = 0
+    while p < len(data):
+        ni, p = rp.read_ci(data, p)
+        if names[ni][0] == "None":
+            return p
+        info = data[p]
+        p += 1
+        pt = info & 0x0F
+        st = (info >> 4) & 7
+        arr = (info & 0x80) != 0
+        if pt == 10:
+            _, p = rp.read_ci(data, p)
+        if st < 5:
+            sz = {0: 1, 1: 2, 2: 4, 3: 12, 4: 16}[st]
+        elif st == 5:
+            sz = data[p]; p += 1
+        elif st == 6:
+            sz = struct.unpack_from("<H", data, p)[0]; p += 2
+        else:
+            sz = struct.unpack_from("<I", data, p)[0]; p += 4
+        if pt == 3:
+            sz = 0
+        elif arr:
+            b0 = data[p]
+            p += 1 if (b0 & 0x80) == 0 else (2 if (b0 & 0x40) == 0 else 4)
+        p += sz
+    raise ValueError("Missing None property terminator")
+
+
 # ----------------------------------------------------------------------------------------------
 # USkeletalMesh
 # ----------------------------------------------------------------------------------------------
@@ -419,11 +551,18 @@ def parse_skeletal_mesh(d, lod_end, is_xb, lic=None):
     return S
 
 
-def emit_skeletal_pc(S, seed, default_anim_ref=None):
+def emit_skeletal_pc(S, seed, default_anim_ref=None, force_default_anim=False):
     r1 = zlib.crc32(seed + b"a") & 0x7FFF
     r2 = zlib.crc32(seed + b"b") & 0x7FFF
     defanim = S["defanim"]
-    if default_anim_ref is not None and defanim == b"\x00":
+    # 0 is a sentinel: force a null DefaultAnim even when the Xbox mesh already
+    # points at one. force_default_anim writes default_anim_ref over that Xbox
+    # ref (NPC meshes: retail npc.Experienced). A null DefaultAnim leaves the
+    # pawn's anim instance unset, so the mesh stays on the bind pose and the
+    # hit trace faults on it.
+    if default_anim_ref == 0 and not force_default_anim:
+        defanim = b"\x00"
+    elif default_anim_ref not in (None, 0) and (force_default_anim or defanim == b"\x00"):
         defanim = rp.write_ci(default_anim_ref)
     out = bytearray(S["head"] + S["ver"] + S["points_tmp"])
     out += struct.pack("<f", float(r1))

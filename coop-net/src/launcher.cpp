@@ -228,6 +228,57 @@ std::vector<uint8_t> BuildStub(uint32_t cave, uint32_t data, uint32_t entry, uin
     return asm_code.bytes;
 }
 
+std::vector<uint8_t> BuildApcStub(uint32_t data) {
+    const uint32_t status_addr = data + offsetof(RemoteData, status);
+    const uint32_t name_addr = data + offsetof(RemoteData, name);
+    const uint32_t path_addr = data + offsetof(RemoteData, path);
+    const uint32_t load_library = ProcAddress(L"kernel32.dll", "LoadLibraryW");
+    const uint32_t get_proc = ProcAddress(L"kernel32.dll", "GetProcAddress");
+
+    Asm asm_code;
+    asm_code.u8(0x60);  // pushad
+    asm_code.u8(0x9C);  // pushfd
+    asm_code.mov_eax(status_addr);
+    asm_code.u8(0xC7);
+    asm_code.u8(0x00);
+    asm_code.u32(3);  // status = stub started
+
+    asm_code.mov_eax(load_library);
+    asm_code.push_imm(path_addr);
+    asm_code.call_eax();
+    asm_code.test_eax();
+    const size_t jz_load = asm_code.jz_near();
+
+    asm_code.push_imm(name_addr);
+    asm_code.u8(0x50);  // push hmodule
+    asm_code.mov_eax(get_proc);
+    asm_code.call_eax();
+    asm_code.test_eax();
+    const size_t jz_proc = asm_code.jz_near();
+    asm_code.call_eax();  // ScctCoopNet_Install(), cdecl, no arguments
+
+    asm_code.push_imm(1);
+    const size_t jmp_join = asm_code.jmp_near();
+
+    const size_t fail = asm_code.size();
+    asm_code.patch_rel32(jz_load, fail);
+    asm_code.patch_rel32(jz_proc, fail);
+    asm_code.push_imm(2);
+
+    const size_t join = asm_code.size();
+    asm_code.patch_rel32(jmp_join, join);
+    asm_code.u8(0x58);  // pop eax (1 = loaded, 2 = failed)
+    asm_code.mov_edx(status_addr);
+    asm_code.u8(0x89);
+    asm_code.u8(0x02);  // mov [edx], eax
+    asm_code.u8(0x9D);  // popfd
+    asm_code.u8(0x61);  // popad
+    asm_code.u8(0xC2);  // ret 4 (PAPCFUNC __stdcall 1 argument)
+    asm_code.u8(0x04);
+    asm_code.u8(0x00);
+    return asm_code.bytes;
+}
+
 using NtQueryInformationProcessFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
 struct ProcessBasicInformation {
@@ -291,6 +342,13 @@ int Launch(const std::wstring& exe, const std::wstring& dll) {
     std::printf("fg_avant=%lu\n", ForegroundPid());
 
     std::wstring command = L"\"" + exe + L"\"";
+    wchar_t test_map[128]{};
+    const DWORD tm_len = GetEnvironmentVariableW(L"SCCT_TEST_MAP", test_map, _countof(test_map));
+    if (tm_len > 0 && tm_len < _countof(test_map)) {
+        command += L" ";
+        command += test_map;
+        command += L" -nointro";
+    }
     std::vector<wchar_t> command_buf(command.begin(), command.end());
     command_buf.push_back(L'\0');
     const std::wstring work = DirectoryOf(exe);
@@ -322,6 +380,51 @@ int Launch(const std::wstring& exe, const std::wstring& dll) {
         goto resume;
     }
     std::printf("base=0x%08lX entree=0x%08lX\n", base, entry);
+
+    {
+        const std::wstring uplay32_path = work + L"\\uplay32.dll";
+        const bool has_uplay32 = GetFileAttributesW(uplay32_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (has_uplay32) {
+            remote = static_cast<uint8_t*>(VirtualAllocEx(info.hProcess, nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                                                          PAGE_EXECUTE_READWRITE));
+            if (!remote) {
+                std::fprintf(stderr, "allocation du stub APC impossible, reprise sans DLL\n");
+                goto resume;
+            }
+            const uint32_t cave = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(remote));
+            RemoteData data{};
+            data.status = 0;
+            std::strncpy(data.name, "ScctCoopNet_Install", sizeof(data.name) - 1);
+            if (dll.size() >= MAX_PATH) {
+                std::fprintf(stderr, "chemin de DLL trop long\n");
+                goto resume;
+            }
+            std::wmemcpy(data.path, dll.c_str(), dll.size() + 1);
+            const std::vector<uint8_t> stub = BuildApcStub(cave + kDataOffset);
+            if (stub.empty() || stub.size() > kDataOffset ||
+                !ProcAddress(L"kernel32.dll", "LoadLibraryW") ||
+                !ProcAddress(L"kernel32.dll", "GetProcAddress")) {
+                std::fprintf(stderr, "stub APC incomplet\n");
+                goto resume;
+            }
+            if (!WriteMem(info.hProcess, cave + kDataOffset, &data, sizeof(data)) ||
+                !WriteMem(info.hProcess, cave, stub.data(), stub.size())) {
+                std::fprintf(stderr, "ecriture du stub APC impossible\n");
+                goto resume;
+            }
+            FlushInstructionCache(info.hProcess, remote, stub.size());
+            if (QueueUserAPC(reinterpret_cast<PAPCFUNC>(remote), info.hThread, 0) == 0) {
+                std::fprintf(stderr, "QueueUserAPC a echoue (%lu), reprise sans DLL\n", GetLastError());
+                goto resume;
+            }
+            ResumeThread(info.hThread);
+            result = WaitForStatus(info.hProcess, cave + kDataOffset + offsetof(RemoteData, status));
+            std::printf("fg_apres=%lu\n", ForegroundPid());
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            return result;
+        }
+    }
 
     if (!VirtualProtectEx(info.hProcess, reinterpret_cast<LPVOID>(static_cast<uintptr_t>(entry)), kOrigLen,
                           PAGE_EXECUTE_READWRITE, &old_protect) ||
@@ -537,6 +640,13 @@ std::vector<uint8_t> BuildHoldStub(uint32_t data) {
 
 int InjectHold(const std::wstring& exe, const std::wstring& dll) {
     std::wstring command = L"\"" + exe + L"\"";
+    wchar_t test_map[128]{};
+    const DWORD tm_len = GetEnvironmentVariableW(L"SCCT_TEST_MAP", test_map, _countof(test_map));
+    if (tm_len > 0 && tm_len < _countof(test_map)) {
+        command += L" ";
+        command += test_map;
+        command += L" -nointro";
+    }
     std::vector<wchar_t> command_buf(command.begin(), command.end());
     command_buf.push_back(L'\0');
     const std::wstring work = DirectoryOf(exe);

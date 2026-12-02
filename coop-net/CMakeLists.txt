@@ -193,6 +193,12 @@ set_target_properties(scct-relay-test PROPERTIES OUTPUT_NAME "scct-relay-test")
 add_executable(scct-hook-path src/hook_path.cpp)
 target_link_libraries(scct-hook-path PRIVATE ws2_32)
 set_target_properties(scct-hook-path PROPERTIES OUTPUT_NAME "scct-hook-path")
+
+add_executable(scct_audio_probe tools_native/scct_audio_probe.cpp)
+target_link_libraries(scct_audio_probe PRIVATE ole32 avrt)
+
+add_executable(scct_crash_dumper tools_native/scct_crash_dumper.cpp)
+target_link_libraries(scct_crash_dumper PRIVATE dbghelp)
 if(MSVC)
     target_link_options(scct-coop-launch PRIVATE /ENTRY:wmainCRTStartup)
 endif()

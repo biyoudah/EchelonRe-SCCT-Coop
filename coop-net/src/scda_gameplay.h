@@ -19,3 +19,11 @@ void ScdaNotifyLocalizedKey(const wchar_t* section, const wchar_t* key);
 
 // Called every frame on the main game thread from UGameEngine::Tick.
 void ScdaGameplayTick(float dt, bool in_level);
+
+// Returns the cached local player controller pointer (set by co-op dispatch or
+// engine tick scan).  May be nullptr if the player hasn't spawned yet.
+uint8_t* GetLocalEpc();
+
+// Returns the cached UGameEngine pointer captured from Hook_GameEngineTick
+// across both SCDA and retail Chaos Theory maps.
+uint8_t* GetGameEnginePtr();

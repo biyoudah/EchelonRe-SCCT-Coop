@@ -298,21 +298,22 @@ def convert_bank(
         block = 36 if channels == 1 else 72
         src_tag, src_loc = wave_source(src)
         key = (src_tag, adpcm_off, adpcm_size, channels)
-        if key in decoded or not src_tag or not rate or not adpcm_size or adpcm_size % block:
+        if key in decoded or not src_tag or not rate or adpcm_size < block:
             if key not in decoded:
                 skipped += 1
             continue
+        adpcm_read_sz = (adpcm_size // block) * block
         if src_tag == "RESIDENT":
-            if resident_blob is None or adpcm_off + adpcm_size > len(resident_blob):
+            if resident_blob is None or adpcm_off + adpcm_read_sz > len(resident_blob):
                 skipped += 1
                 continue
-            blob = resident_blob[adpcm_off : adpcm_off + adpcm_size]
+            blob = resident_blob[adpcm_off : adpcm_off + adpcm_read_sz]
         else:
             foff, fsize = src_loc
-            if adpcm_off + adpcm_size > fsize:
+            if adpcm_off + adpcm_read_sz > fsize:
                 skipped += 1
                 continue
-            blob = read_at(iso_f, foff + adpcm_off, adpcm_size)
+            blob = read_at(iso_f, foff + adpcm_off, adpcm_read_sz)
         pcm_bytes = decode_adpcm(blob, channels)
         if not pcm_bytes:
             skipped += 1
@@ -628,12 +629,55 @@ def build(ct_sounds, bank_name=BANK_NAME, out_name=OUT_NAME):
             print(f"  {lang}/MAPS.LM0 -> {out_lm} bank off={off_lm:#x} size={len(lm_blob):#x}")
 
 
+def install_all(ct_sounds, pack_dir):
+    """Install SCDA_MAPS.SM0/LM0 and SCDA_STREAM.SS0/LS0 on top of untouched retail banks."""
+    import json
+
+    manifest_path = os.path.join(pack_dir, "manifest.json")
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+    maps = manifest["maps"]
+
+    with open(os.path.join(pack_dir, manifest["sfx_pcm"]), "rb") as sf:
+        sfx_pcm = sf.read()
+    with open(os.path.join(pack_dir, manifest["dlg_pcm"]), "rb") as df:
+        dlg_pcm = df.read()
+
+    sm0 = os.path.join(ct_sounds, "MAPS.SM0")
+    ss0 = os.path.join(ct_sounds, "STREAM.SS0")
+    out_sm = os.path.join(ct_sounds, "SCDA_MAPS.SM0")
+    out_ss = os.path.join(ct_sounds, "SCDA_STREAM.SS0")
+    sfx_base = append_stream(ss0, out_ss, sfx_pcm)
+    sfx_entries = []
+    for item in maps:
+        with open(os.path.join(pack_dir, item["sfx_bank"]), "rb") as bf:
+            sfx_entries.append((item["out_name"], relocate_bank_blob(bf.read(), sfx_base)))
+    append_banks_batch(sm0, out_sm, sfx_entries)
+    print(f"[install-all] {out_sm}: appended {len(sfx_entries)} banks (sfx_base={sfx_base:#x})")
+
+    for lang in ("int", "org"):
+        lm0 = os.path.join(ct_sounds, lang, "MAPS.LM0")
+        ls0 = os.path.join(ct_sounds, lang, "STREAM.LS0")
+        if not (os.path.isfile(lm0) and os.path.isfile(ls0)):
+            continue
+        out_lm = os.path.join(ct_sounds, lang, "SCDA_MAPS.LM0")
+        out_ls = os.path.join(ct_sounds, lang, "SCDA_STREAM.LS0")
+        dlg_base = append_stream(ls0, out_ls, dlg_pcm)
+        dlg_entries = []
+        for item in maps:
+            with open(os.path.join(pack_dir, item["dlg_bank"]), "rb") as bf:
+                dlg_entries.append((item["out_name"], relocate_bank_blob(bf.read(), dlg_base)))
+        append_banks_batch(lm0, out_lm, dlg_entries)
+        print(f"[install-all] {out_lm}: appended {len(dlg_entries)} banks (dlg_base={dlg_base:#x})")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--map", default=BANK_NAME, help="SCDA Xbox bank/map name (e.g. x01_coop_ice_a)")
     parser.add_argument("--out-name", default=OUT_NAME, help="Target SCCT bank/map name (e.g. scda_ice_a)")
     parser.add_argument("--sounds", default=r"D:\Jeux\Tom Clancys Splinter Cell Chaos Theory\Data\Sounds")
     parser.add_argument("--export-pack", default="", help="Export deduplicated audio pack to directory")
+    parser.add_argument("--install-all", default="", help="Install exported audio pack into --sounds on top of retail banks")
     args = parser.parse_args()
     if args.export_pack:
         import json
@@ -642,6 +686,9 @@ def main():
             meta = json.load(f).get("maps", {})
         maps_list = [{"map_name": k, **v} for k, v in meta.items()]
         export_audio_pack(maps_list, args.export_pack)
+        return
+    if args.install_all:
+        install_all(args.sounds, args.install_all)
         return
     build(args.sounds, bank_name=args.map, out_name=args.out_name)
 

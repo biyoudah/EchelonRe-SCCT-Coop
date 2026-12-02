@@ -65,6 +65,7 @@ struct B2BState {
 };
 
 B2BState g_b2b{};
+uint8_t* g_game_engine = nullptr;
 uint8_t* g_local_epc = nullptr;
 uint8_t* g_local_disp = nullptr;
 int g_autotest_mode = 0;  // 0 = off, 1 = host, 2 = guest
@@ -336,7 +337,13 @@ void PlaceAtShaftExit(uint8_t* pawn, uint8_t* vol, float top_z, float sign) {
 
 int __fastcall Hook_CoopDispatchIsAvailable(void* self, void* edx) {
     if (GetActiveScdaMap()[0] == L'\0' || !IsValidPtr(self)) {
-        return g_orig_coop_dispatch_is_available(self, edx);
+        __try {
+            return g_orig_coop_dispatch_is_available(self, edx);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ScdaLogMsg("scda_seh_dispatch_is_available_fastpath_crash self=0x%p ec=0x%08lX",
+                       self, static_cast<unsigned long>(GetExceptionCode()));
+            return 0;
+        }
     }
 
     auto* disp = reinterpret_cast<uint8_t*>(self);
@@ -400,7 +407,13 @@ int __fastcall Hook_CoopDispatchIsAvailable(void* self, void* edx) {
         }
     }
 
-    avail = g_orig_coop_dispatch_is_available(self, edx);
+    __try {
+        avail = g_orig_coop_dispatch_is_available(self, edx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ScdaLogMsg("scda_seh_dispatch_is_available_crash self=0x%p ec=0x%08lX",
+                   self, static_cast<unsigned long>(GetExceptionCode()));
+        avail = 0;
+    }
     if (lifted) {
         *vol_z = orig_z;
     }
@@ -423,7 +436,12 @@ int __fastcall Hook_CoopDispatchIsAvailable(void* self, void* edx) {
 
 void __fastcall Hook_CoopDispatchInitInteract(void* self, void* edx, void* instigator, uint8_t action_idx) {
     if (GetActiveScdaMap()[0] == L'\0' || !IsValidPtr(self)) {
-        g_orig_coop_dispatch_init_interact(self, edx, instigator, action_idx);
+        __try {
+            g_orig_coop_dispatch_init_interact(self, edx, instigator, action_idx);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ScdaLogMsg("scda_seh_dispatch_init_interact_fastpath_crash self=0x%p instigator=0x%p ec=0x%08lX",
+                       self, instigator, static_cast<unsigned long>(GetExceptionCode()));
+        }
         return;
     }
 
@@ -453,7 +471,12 @@ void __fastcall Hook_CoopDispatchInitInteract(void* self, void* edx, void* insti
         }
     }
 
-    g_orig_coop_dispatch_init_interact(self, edx, instigator, action_idx);
+    __try {
+        g_orig_coop_dispatch_init_interact(self, edx, instigator, action_idx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ScdaLogMsg("scda_seh_dispatch_init_interact_crash self=0x%p instigator=0x%p ec=0x%08lX",
+                   self, instigator, static_cast<unsigned long>(GetExceptionCode()));
+    }
     if (lifted) {
         *vol_z = orig_z;
     }
@@ -516,15 +539,23 @@ DualInterroState InspectDualInterroState(uint8_t* npc_pawn, uint8_t* epc, float*
 }
 
 void __fastcall Hook_ENpcZoneGetDescription(void* self, void* edx, void* actions_arr, void* epc) {
+    auto safe_orig = [&](void* s, void* a, void* e) {
+        __try {
+            g_orig_npc_zone_get_desc(s, edx, a, e);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ScdaLogMsg("scda_seh_npc_zone_desc_crash self=0x%p ec=0x%08lX",
+                       s, static_cast<unsigned long>(GetExceptionCode()));
+        }
+    };
     if (GetActiveScdaMap()[0] == L'\0' || !IsValidPtr(self)) {
-        g_orig_npc_zone_get_desc(self, edx, actions_arr, epc);
+        safe_orig(self, actions_arr, epc);
         return;
     }
 
     auto* zone = reinterpret_cast<uint8_t*>(self);
     const uint8_t state = *(zone + 0x2D0);
     if (state != 2) {
-        g_orig_npc_zone_get_desc(self, edx, actions_arr, epc);
+        safe_orig(self, actions_arr, epc);
         return;
     }
 
@@ -545,18 +576,27 @@ void __fastcall Hook_ENpcZoneGetDescription(void* self, void* edx, void* actions
     if (istate == DualInterroState::DualReady) {
         InterlockedExchange(&g_interro_stage, 1);
         InterlockedExchange(&g_dual_interro_prompt_active, 1);
-        g_orig_npc_zone_get_desc(self, edx, actions_arr, epc);
+        safe_orig(self, actions_arr, epc);
         InterlockedExchange(&g_dual_interro_prompt_active, 0);
         return;
     }
 
-    g_orig_npc_zone_get_desc(self, edx, actions_arr, epc);
+    safe_orig(self, actions_arr, epc);
 }
 
 int __fastcall Hook_SpeechDispatcherTrigger(void* self, void* edx, void* npc, void* speech_type_ptr,
                                             void* out_pattern) {
+    auto safe_orig = [&](void* s, void* n, void* st, void* op) -> int {
+        __try {
+            return g_orig_speech_trigger(s, edx, n, st, op);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ScdaLogMsg("scda_seh_speech_trigger_crash self=0x%p ec=0x%08lX",
+                       s, static_cast<unsigned long>(GetExceptionCode()));
+            return 0;
+        }
+    };
     if (GetActiveScdaMap()[0] == L'\0' || !IsValidPtr(self)) {
-        return g_orig_speech_trigger(self, edx, npc, speech_type_ptr, out_pattern);
+        return safe_orig(self, npc, speech_type_ptr, out_pattern);
     }
 
     auto* sdisp = reinterpret_cast<uint8_t*>(self);
@@ -572,12 +612,12 @@ int __fastcall Hook_SpeechDispatcherTrigger(void* self, void* edx, void* npc, vo
                 ScdaLogMsg("scda_dual_interro_blocked dist=%.1f", static_cast<double>(dist));
                 return 0;
             }
-            const int r = g_orig_speech_trigger(self, edx, npc, speech_type_ptr, out_pattern);
+            const int r = safe_orig(self, npc, speech_type_ptr, out_pattern);
             ScdaLogMsg("scda_dual_interro_dispatched ret=%d dist=%.1f", r, static_cast<double>(dist));
             return r;
         }
     }
-    return g_orig_speech_trigger(self, edx, npc, speech_type_ptr, out_pattern);
+    return safe_orig(self, npc, speech_type_ptr, out_pattern);
 }
 
 void FindAutotestVolumes(void* glevel) {
@@ -730,6 +770,10 @@ void RunAutotestStep() {
 
 void __fastcall Hook_GameEngineTick(void* self, void* edx, float dt) {
     g_orig_game_engine_tick(self, edx, dt);
+    if (IsValidPtr(self)) {
+        g_game_engine = reinterpret_cast<uint8_t*>(self);
+    }
+    ScdaNotifyDareBanksIfReady();
     if (!IsValidPtr(self) || GetActiveScdaMap()[0] == L'\0') {
         return;
     }
@@ -806,6 +850,14 @@ bool InstallGameplayHook(const char* name, uintptr_t rva, const uint8_t* exp, si
 
 }  // namespace
 
+uint8_t* GetLocalEpc() {
+    return g_local_epc;
+}
+
+uint8_t* GetGameEnginePtr() {
+    return g_game_engine;
+}
+
 int InstallScdaGameplayHooks(uintptr_t exe_base) {
     g_exe_base = exe_base;
     if (exe_base == 0) {
@@ -866,6 +918,9 @@ void OnScdaMapLoaded(const wchar_t* map_name) {
     g_known_vol8 = nullptr;
     g_autotest_step = 0;
     g_autotest_t0 = 0;
+    // Banks were cached at audio init, while the map flag was still empty.
+    // Re-load now that the flag matches this transition.
+    ScdaReopenDareBanks();
 
     if (!map_name || map_name[0] == L'\0') {
         return;
@@ -1023,10 +1078,6 @@ bool ScdaOverrideInteractionLabel(const wchar_t* section, const wchar_t* key, wc
     if (_wcsicmp(key, L"NpcZone2") == 0 &&
         InterlockedCompareExchange(&g_dual_interro_prompt_active, 0, 0) != 0) {
         return CopyLabel(out_buf, out_cap, L"Dual Interrogation");
-    }
-
-    if (_wcsicmp(key, L"PickupObject") == 0) {
-        return CopyLabel(out_buf, out_cap, L"Pick Up Document");
     }
 
     return false;

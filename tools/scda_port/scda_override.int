@@ -13,7 +13,10 @@ Breaker02=Pull Breaker 2
 Tutorial=Show Tutorial
 EndMission=Extract
 Talktognome=Talk To
-PickupObject=Pick Up Document
+CutWire=Cut Wire
+Radio=Use Radio
+SnowBall=Snowball
+SaveCheckPoint=Save Checkpoint
 Custom interaction=Interact
 
 [HUD]
@@ -23,3 +26,10 @@ TeamInterrogation=Dual Interrogation
 
 [Progress]
 Loading=Loading...
+
+[KEYCARD]
+Name=Keycard
+NameShort=Keycard
+
+[Computer]
+VentInfoEmail=Vent 24-A Maintenance

@@ -42,6 +42,11 @@ static bool FileExistsW(const wchar_t* path) {
 }
 
 static DWORD WINAPI ProxyInitThread(LPVOID param) {
+    // Allow scct-coop-launch.exe's main-thread EntryPoint/APC stub to initialize
+    // ScctCoopNet.dll first without racing; ScctCoopNet_Install() also serializes callers.
+    if (GetModuleHandleW(L"ScctCoopNet.dll") == nullptr) {
+        Sleep(150);
+    }
     HMODULE self_mod = static_cast<HMODULE>(param);
     wchar_t dir[MAX_PATH] = {};
     GetModuleDir(self_mod, dir, MAX_PATH);

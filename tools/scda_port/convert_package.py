@@ -18,34 +18,39 @@ try:
 except ImportError:
     convert_loading = None
 
-# SCDA-only classes mapped to closest retail SCCT PC equivalents
+# SCDA-only classes: ported via System/SCDA_Classes.u (real SCDA UnrealScript subclasses)
+# except native D3D9 shader materials and pure-AI/editor-note equivalents.
 SCDA_CLASS_MAP = {
-    ("echelongameobject", "esnowball"): ("echelongameobject", "ebottlewine"),
-    ("echeloningredient", "ecardreader"): ("echeloningredient", "eretinalscanner"),
-    ("echeloningredient", "ekeycard"): ("echeloningredient", "egameplayobjectpickup"),
-    ("echelon", "esavecheckpointvolume"): ("echelon", "evolume"),
-    ("engine", "emitterinstancer"): ("engine", "emitter"),
+    ("echelongameobject", "esnowball"): ("scda_classes", "ESnowBall"),
+    ("echelongameobject", "eicechunk"): ("scda_classes", "EIceChunk"),
+    ("echeloningredient", "ecardreader"): ("scda_classes", "ECardReader"),
+    ("echeloningredient", "ecardreaderinteraction"): ("scda_classes", "ECardReaderInteraction"),
+    ("echeloningredient", "ekeycard"): ("scda_classes", "EKeyCard"),
+    ("echelon", "esavecheckpointvolume"): ("scda_classes", "ESaveCheckPointVolume"),
+    ("echelon", "esavecheckpointinteraction"): ("scda_classes", "ESaveCheckPointInteraction"),
+    ("engine", "emitterinstancer"): ("scda_classes", "EmitterInstancer"),
     ("engine", "scx_fingerprint_material"): ("engine", "scx_basic_material"),
     ("engine", "scx_heatdistortion_material"): ("engine", "scx_eev_material"),
     ("engine", "scx_refractiveglass_material"): ("engine", "scx_glass_material"),
-    ("echelon", "eleggrabinteraction"): ("echelon", "ewindowgrabinteraction"),
-    ("echelon", "eloopmover"): ("echelon", "etrapmover"),
+    ("echelon", "eleggrabinteraction"): ("scda_classes", "ELegGrabInteraction"),
+    ("echelon", "eloopmover"): ("scda_classes", "ELoopMover"),
     ("echelonai", "soldierfriendly"): ("echelonai", "basesoldier"),
-    ("echeloningredient", "eberetta92fsw"): ("echeloningredient", "epya"),
-    ("echeloningredient", "ecutwireinteraction"): ("echeloningredient", "ewirehackinteraction"),
-    ("echeloningredient", "eradio"): ("echeloningredient", "eswitchobject"),
-    ("echeloningredient", "esearchlight"): ("echeloningredient", "ealarmlight"),
-    ("echeloningredient", "euavhelico"): ("echeloningredient", "ehelicopter"),
+    ("echeloningredient", "eberetta92fsw"): ("scda_classes", "EBeretta92FSW"),
+    ("echeloningredient", "ecutwireinteraction"): ("scda_classes", "ECutWireInteraction"),
+    ("echeloningredient", "eradio"): ("scda_classes", "ERadio"),
+    ("echeloningredient", "esoundinteraction"): ("scda_classes", "ESoundInteraction"),
+    ("echeloningredient", "esearchlight"): ("scda_classes", "ESearchLight"),
+    ("echeloningredient", "euavhelico"): ("scda_classes", "EUAVHelico"),
     ("engine", "ellipsoidactor"): ("engine", "note"),
     ("engine", "esoftbody"): ("engine", "esoftbodyactor"),
     ("echeloningredient", "esbcustom"): ("echeloningredient", "egameplayobjectdisplay"),
     ("echeloningredient", "esbrope"): ("echeloningredient", "egameplayobjectdisplay"),
     ("echeloningredient", "esbcustomactor"): ("echeloningredient", "egameplayobjectdisplay"),
     ("echeloningredient", "esbropeactor"): ("echeloningredient", "egameplayobjectdisplay"),
-    ("engine", "particlespawner"): ("engine", "emitter"),
+    ("engine", "particlespawner"): ("scda_classes", "ParticleSpawner"),
     ("engine", "scx_ice_material"): ("engine", "scx_basic_material"),
-    ("echeloneffect", "brk_explopropane"): ("echeloneffect", "xexplogazbottle"),
-    ("echeloneffect", "xsnowball"): ("echeloneffect", "xem_bottlewatersmall"),
+    ("echeloneffect", "brk_explopropane"): ("scda_classes", "brk_ExploPropane"),
+    ("echeloneffect", "xsnowball"): ("scda_classes", "XSnowBall"),
 }
 
 EXT_DEST_DIR = {
@@ -198,8 +203,15 @@ class PackageData:
 class RetailIndex:
     """Lazy index of retail SCCT PC exports across System/*.u, Data/, and dynamic-pc.umd."""
 
-    def __init__(self):
-        self.umd_path = os.path.join(REPO, "System", "dynamic-pc.umd")
+    def __init__(self, game_dir=None):
+        candidates = [
+            game_dir,
+            REPO,
+            r"D:\Jeux\Tom Clancys Splinter Cell Chaos Theory",
+            r"D:\Games\Splinter Cell Chaos Theory",
+        ]
+        base = next((d for d in candidates if d and os.path.isfile(os.path.join(d, "System", "dynamic-pc.umd"))), REPO)
+        self.umd_path = os.path.join(base, "System", "dynamic-pc.umd")
         self.umd_entries = {}
         with open(self.umd_path, "rb") as f:
             f.seek(-20, 2)
@@ -219,8 +231,8 @@ class RetailIndex:
             self.umd_entries[os.path.basename(nm).lower()] = (nm, off, sz, fl)
 
         self.disk_pkgs = {}
-        for root, _, files in os.walk(REPO):
-            rel = os.path.relpath(root, REPO).lower()
+        for root, _, files in os.walk(base):
+            rel = os.path.relpath(root, base).lower()
             if rel.startswith("scda_coop_maps") or ".git" in rel or rel.startswith("versus"):
                 continue
             for fn in files:
@@ -665,14 +677,19 @@ def convert_mesh_animation(pkg, exp):
     return d[:prop_end] + mc.emit_mesh_anim_pc(*parts), []
 
 
-def convert_skeletal_mesh(pkg, exp, default_anim_ref=None):
+def convert_skeletal_mesh(pkg, exp, default_anim_ref=None, force_default_anim=False):
     """USkeletalMesh XB -> PC (field reordering, PC-only fields added, XB-only u32 dropped)."""
     d = exp["data"]
     _, prop_end, _ = parse_prop_spans(pkg.names, d)
     S = mc.parse_skeletal_mesh(d, mc.ulod_end(prop_end, d), True, pkg.lv)
     if S["_end"] != len(d):
         raise ValueError(f"SkeletalMesh {pkg.name_str(exp['nm'])}: consumed {S['_end']} != {len(d)}")
-    return mc.emit_skeletal_pc(S, pkg.name_str(exp["nm"]).encode(), default_anim_ref=default_anim_ref), []
+    return mc.emit_skeletal_pc(
+        S,
+        pkg.name_str(exp["nm"]).encode(),
+        default_anim_ref=default_anim_ref,
+        force_default_anim=force_default_anim,
+    ), []
 
 
 def _read_fstring_span(b, p):
@@ -1087,7 +1104,7 @@ def walk_ustruct_pc(names, exp_cls_fn, exp, d):
         raise ValueError(f"PC UStruct length mismatch: parsed {p} != {len(d)}")
 
 
-def convert_ustruct_package(pkg, retail=None):
+def convert_ustruct_package(pkg, retail=None, on_missing_prop=None):
     """Expand XB inlined UProperty chains into standalone PC UProperty exports and rewrite Script opcodes."""
     read_ci = rp.read_ci
     write_ci = rp.write_ci
@@ -1128,8 +1145,12 @@ def convert_ustruct_package(pkg, retail=None):
             elif pc_name in ("ClassProperty", "FixedArrayProperty", "MapProperty"):
                 _, p = read_ci(d, p)
                 _, p = read_ci(d, p)
-            elif pc_name not in ("IntProperty", "StrProperty", "BoolProperty", "FloatProperty", "NameProperty"):
+            elif pc_name not in ("IntProperty", "StrProperty", "LocStrProperty", "BoolProperty", "FloatProperty", "NameProperty"):
                 raise ValueError(f"Unsupported XB UProperty subclass {pc_name}")
+            if pc_name == "LocStrProperty" and cur[0] < 0:
+                # CT PC has no LocStrProperty; emit as StrProperty
+                str_nm = pkg.ensure_name("StrProperty", 0x04070010)
+                pkg.imps[-cur[0] - 1]["nm"] = str_nm
             inline_props.append((cur, arr_dim, pflags, cat, extra_unk, d[t0:p]))
             cur = nxt_prop
 
@@ -1170,9 +1191,15 @@ def convert_ustruct_package(pkg, retail=None):
     eventtype_ci_set = set()
 
     def resolve_prop_ref(ref):
+        if ref is None:
+            return b"\x00"
         c_idx, nm_idx, out_idx = ref
         if out_idx > 0:
             if (out_idx, nm_idx) not in prop_map:
+                if on_missing_prop is not None:
+                    fb = on_missing_prop(pkg, ref, retail)
+                    if fb is not None:
+                        return write_ci(fb)
                 raise KeyError(f"Missing inlined UProperty ({out_idx}, {pkg.name_str(nm_idx)})")
             return write_ci(prop_map[(out_idx, nm_idx)])
         key = (c_idx, nm_idx, out_idx)
@@ -1295,10 +1322,10 @@ def prune_echelonpattern(pkg, used_pkg_names_lower=None):
     return pkg
 
 
-def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_keep_exports=None, retail=None, default_anim_ref=None):
+def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_keep_exports=None, retail=None, default_anim_ref=None, preconverted_bodies=None):
     """Convert & serialize a PackageData to SCCT PC (FileVer=100, LicVer=124, PkgFlags=0)."""
     # 0. Expand any XB inlined UProperty chains (echelonpattern.u) into PC exports/imports first
-    if any(e["data"] and pkg.exp_cls_name(e) in ("Class", "State", "Function", "Struct") for e in pkg.exps):
+    if pkg.lv >= 127 and any(e["data"] and pkg.exp_cls_name(e) in ("Class", "State", "Function", "Struct") for e in pkg.exps):
         convert_ustruct_package(pkg, retail=retail if retail is not None else RetailIndex())
 
     # 1. Apply package renames and class remaps directly on ImportTable rows via NameTable
@@ -1310,11 +1337,13 @@ def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_
             if nm_low in pkg_renames:
                 im["nm"] = pkg.ensure_name(pkg_renames[nm_low], pkg.names[im["nm"]][1])
         elif class_remap and out_idx < 0:
-            root_low = pkg.imp_root_pkg(i).lower()
-            # Map before package rename took place? Check original or renamed
+            cur_out_nm = pkg.name_str(pkg.imps[-out_idx - 1]["nm"]).lower()
             for (src_p, src_c), (dst_p, dst_c) in class_remap.items():
-                if nm_low == src_c and (pkg.name_str(pkg.imps[-out_idx - 1]["nm"]).lower() in (src_p, pkg_renames.get(src_p, src_p).lower())):
+                if nm_low == src_c and cur_out_nm in (src_p, pkg_renames.get(src_p, src_p).lower()):
                     im["nm"] = pkg.ensure_name(dst_c, pkg.names[im["nm"]][1])
+                    if dst_p.lower() != cur_out_nm:
+                        im["out"] = _ensure_import(pkg, "Core", "Package", 0, dst_p)
+                    break
 
     if havok_payload is not None:
         for e in pkg.exps:
@@ -1347,6 +1376,9 @@ def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_
         if not e["data"]:
             converted_bodies.append(b"")
             patch_lists.append([])
+        elif preconverted_bodies and e["idx"] in preconverted_bodies:
+            converted_bodies.append(preconverted_bodies[e["idx"]])
+            patch_lists.append([])
         elif cname in ("Texture", "VolumeTexture"):
             body, patches = convert_texture(pkg, e)
             converted_bodies.append(body)
@@ -1364,7 +1396,21 @@ def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_
             converted_bodies.append(body)
             patch_lists.append(patches)
         elif cname == "SkeletalMesh":
-            body, patches = convert_skeletal_mesh(pkg, e, default_anim_ref=default_anim_ref)
+            mesh_def_anim = default_anim_ref
+            force_anim = False
+            if isinstance(default_anim_ref, tuple) and len(default_anim_ref) == 2 and isinstance(default_anim_ref[1], bool):
+                mesh_def_anim, force_anim = default_anim_ref
+            if callable(mesh_def_anim):
+                mesh_def_anim = mesh_def_anim(pkg.name_str(e["nm"]))
+            elif mesh_def_anim == "retail-npc-experienced":
+                # Resolved here, after package renames. An import named "npc"
+                # created earlier is rewritten to scda_<map>_npc, which is the
+                # notify-stripped copy and is not the set the soldier plays.
+                npc_pkg_imp = _ensure_import(pkg, "Core", "Package", 0, "npc")
+                mesh_def_anim = _ensure_import(pkg, "Engine", "MeshAnimation", npc_pkg_imp, "Experienced")
+            body, patches = convert_skeletal_mesh(
+                pkg, e, default_anim_ref=mesh_def_anim, force_default_anim=force_anim
+            )
             converted_bodies.append(body)
             patch_lists.append(patches)
         elif cname == "Level":
@@ -1497,16 +1543,25 @@ def collect_active_export_refs(pkg, root_pkg_lower_set):
     pass
 
 
-def rename_variable_class(pk, map_name, out_name):
-    """CT looks up EchelonPattern.V<launched map name>. Rename vx01_coop_ice_a -> Vscda_ice_a."""
-    old = "v" + map_name.lower()
-    new = "V" + out_name
-    found = False
-    for row in pk.names:
-        if row[0].lower() == old:
-            row[0] = new
-            found = True
-    return new if found else None
+def rename_variable_class(pk, map_name, out_name, fallback_src=None):
+    """CT looks up EchelonPattern.V<launched map name>. Rename vx01_coop_ice_a -> Vscda_ice_a.
+
+    Cut maps (ice_c, ice_d, kin_f) never got a pattern class in the source game,
+    so fall back to renaming the campaign-sibling's class; the engine needs the
+    class to exist under V<out_name> or the load logs a miss and skips objectives.
+    """
+    candidates = ["v" + map_name.lower()]
+    if fallback_src:
+        candidates.append(fallback_src.lower())
+    for old in candidates:
+        found = False
+        for row in pk.names:
+            if row[0].lower() == old:
+                row[0] = "V" + out_name
+                found = True
+        if found:
+            return "V" + out_name
+    return None
 
 
 def _get_actor_prop_offset(d):
@@ -1570,6 +1625,12 @@ def _clone_struct_prop(pk, prop_bytes, new_name_str):
     return rp.write_ci(pk.ensure_name(new_name_str, 0x00070010)) + prop_bytes[after_nm:]
 
 
+def _encode_zero_rotator(pk, name_str):
+    """StructProperty Rotator, 12 zero bytes (pitch/yaw/roll). Info 0x3A matches retail."""
+    rot_nm = pk.ensure_name("Rotator", 0x00070010)
+    return rp.write_ci(pk.ensure_name(name_str, 0x00070010)) + b"\x3a" + rp.write_ci(rot_nm) + (b"\x00" * 12)
+
+
 def _encode_bytes_prop_size(pt_and_arr_base, body):
     n = len(body)
     if n < 256:
@@ -1601,23 +1662,101 @@ def patch_scda_level_actors(pk, parsed_pkgs):
     pya_ref = _ensure_import(pk, "Core", "Class", ech_ing_imp, "EPYa")
 
     target_classes = (
-        "ekeycard",
-        "ecardreader",
         "ecoopinteractvolume",
         "ecoopsuccessvolume",
         "evolume",
         "egameplayobjectpickup",
         "ecustomobjectiveinteraction",
+        "navmeshactor",
+        "eaivolume",
         "eaigenericnpc",
+        "eexperienced",
         "edisplacesoldier",
         "eelite",
         "ecivilian",
+        "enorthkoreansoldier",
+        "einexperienced",
         "emusic",
         "echelonplayerstart",
         "espeechdispatcher",
         "echelonlevelinfo",
         "eaizone",
+        "esearchlight",
+        "computeremail",
+        "eswingingdoor",
     )
+
+    # Pre-pass: extract EAIZone.Behaviors[i] -> guard_behavior_props[member_exp_idx]
+    # so each guard actor receives Default / PostSearch / PostAttack / Pre* / Post* directly.
+    _BEHAVIOR_COPY_PROPS = {
+        "default", "postsearch", "postattack",
+        "presearcht", "postsearcht", "preattackt", "postattackt",
+        "presearcha", "postsearcha", "preattacka", "postattacka",
+    }
+    guard_behavior_props = {}
+    for ze in pk.exps:
+        if not ze["data"] or pk.exp_cls_name(ze).lower() != "eaizone":
+            continue
+        zd = ze["data"]
+        zsf = _get_actor_prop_offset(zd)
+        try:
+            zspans, _, _ = parse_prop_spans(pk.names, zd[zsf:])
+        except Exception:
+            continue
+        z_members = []
+        z_behaviors = []
+        for znm, zps, zpe in zspans:
+            znl = znm.lower()
+            if znl == "members":
+                chunk = zd[zsf + zps : zsf + zpe]
+                _, zq = rp.read_ci(chunk, 0)
+                zinfo = chunk[zq]
+                zq += 1
+                zsbits = (zinfo >> 4) & 7
+                if zsbits == 5:
+                    zq += 1
+                elif zsbits == 6:
+                    zq += 2
+                elif zsbits == 7:
+                    zq += 4
+                cnt, zq = rp.read_ci(chunk, zq)
+                for _ in range(cnt):
+                    ref, zq = rp.read_ci(chunk, zq)
+                    z_members.append(ref)
+            elif znl == "behaviors":
+                chunk = zd[zsf + zps : zsf + zpe]
+                _, zq = rp.read_ci(chunk, 0)
+                zinfo = chunk[zq]
+                zq += 1
+                zsbits = (zinfo >> 4) & 7
+                if zsbits == 5:
+                    zsz = chunk[zq]
+                    zq += 1
+                elif zsbits == 6:
+                    zsz = struct.unpack_from("<H", chunk, zq)[0]
+                    zq += 2
+                elif zsbits == 7:
+                    zsz = struct.unpack_from("<I", chunk, zq)[0]
+                    zq += 4
+                else:
+                    continue
+                val = chunk[zq : zq + zsz]
+                cnt, w = rp.read_ci(val, 0)
+                for _ in range(cnt):
+                    try:
+                        bspans, bpe, _ = parse_prop_spans(pk.names, val[w:])
+                    except Exception:
+                        break
+                    per_guard = {}
+                    for bnm, bps, bpend in bspans:
+                        if bnm.lower() in _BEHAVIOR_COPY_PROPS:
+                            per_guard[bnm.lower()] = val[w + bps : w + bpend]
+                    z_behaviors.append(per_guard)
+                    w += bpe
+        for gi in range(min(len(z_members), len(z_behaviors))):
+            mref = z_members[gi]
+            if mref > 0 and z_behaviors[gi]:
+                guard_behavior_props[mref] = z_behaviors[gi]
 
     keycard_fixed = 0
     cardreader_fixed = 0
@@ -1628,6 +1767,10 @@ def patch_scda_level_actors(pk, parsed_pkgs):
     pstart_fixed = 0
     speech_fixed = 0
     col_fixed = 0
+    bark_fixed = 0
+    behavior_fixed = 0
+    strtype_fixed = 0
+    lock_fixed = 0
     for e in pk.exps:
         if not e["data"]:
             continue
@@ -1635,38 +1778,67 @@ def patch_scda_level_actors(pk, parsed_pkgs):
         if cls_low not in target_classes:
             continue
         d = bytearray(e["data"])
-        sf_end = _get_actor_prop_offset(d)
+        sf_end = 0 if cls_low == "computeremail" else _get_actor_prop_offset(d)
         spans, _, none_start = parse_prop_spans(pk.names, d[sf_end:])
         existing = {nm.lower() for nm, _, _ in spans}
         drop_props = set()
         replacements = {}
         prefix = bytearray()
 
-        if cls_low == "ekeycard":
-            # EKeyCard remaps to EGameplayObjectPickup, which lacks pickup/collision/mesh defaults.
-            if "bpickable" not in existing:
-                prefix += rp.write_ci(pk.ensure_name("bPickable", 0x00070010)) + b"\xd3\x00"
-            if "bdamageable" not in existing:
-                prefix += rp.write_ci(pk.ensure_name("bDamageable", 0x00070010)) + b"\x53\x00"
-            for col_nm in ("ColFlagPlayer", "ColFlagHavok", "ColFlagCamera"):
-                if col_nm.lower() not in existing:
-                    prefix += rp.write_ci(pk.ensure_name(col_nm, 0x00070010)) + b"\x01\x03"
-            if keycard_ref is not None and "staticmesh" not in existing:
-                prefix += _encode_obj_prop(pk.ensure_name("StaticMesh", 0x00070010), keycard_ref)
-            if "objectname" not in existing:
-                prefix += rp.write_ci(pk.ensure_name("ObjectName", 0x00070010)) + b"\x5d\x09\x08KeyCard\x00"
-            if prefix:
-                keycard_fixed += 1
-        elif cls_low == "ecardreader":
-            # ECardReader remaps to ESwitchObject; ensure collision + interaction label so players can trigger it.
-            for col_nm in ("ColFlagPlayer", "ColFlagHavok", "ColFlagCamera"):
-                if col_nm.lower() not in existing:
-                    prefix += rp.write_ci(pk.ensure_name(col_nm, 0x00070010)) + b"\x01\x03"
-            if "objectname" not in existing:
-                prefix += rp.write_ci(pk.ensure_name("ObjectName", 0x00070010)) + b"\x5d\x0c\x0bCardReader\x00"
-            if prefix:
-                cardreader_fixed += 1
-        elif cls_low == "ecoopinteractvolume":
+        if e["idx"] in guard_behavior_props:
+            for bnl, braw in guard_behavior_props[e["idx"]].items():
+                if bnl not in existing:
+                    prefix += braw
+                    existing.add(bnl)
+                    behavior_fixed += 1
+
+        if cls_low in ("computeremail", "ecustomobjectiveinteraction"):
+            for idx_s, (nm, p_start, p_end) in enumerate(spans):
+                seg = bytearray(d[sf_end + p_start : sf_end + p_end])
+                _, q = rp.read_ci(seg, 0)
+                if q < len(seg) and (seg[q] & 0x0F) == 0:
+                    seg[q] = seg[q] | 0x0D  # StrProperty
+                    replacements[idx_s] = bytes(seg)
+                    strtype_fixed += 1
+
+        if cls_low == "eswingingdoor":
+            for idx_s, (nm, p_start, p_end) in enumerate(spans):
+                if nm.lower() != "picklocksetting":
+                    continue
+                seg = bytearray(d[sf_end + p_start : sf_end + p_end])
+                _, q = rp.read_ci(seg, 0)
+                info = seg[q]
+                q += 1
+                if (info & 0x0F) == 10:
+                    _, q = rp.read_ci(seg, q)
+                    sbits = (info >> 4) & 7
+                    if sbits == 5:
+                        sz = seg[q]
+                        q += 1
+                    elif sbits == 6:
+                        sz = struct.unpack_from("<H", seg, q)[0]
+                        q += 2
+                    elif sbits == 7:
+                        sz = struct.unpack_from("<I", seg, q)[0]
+                        q += 4
+                    else:
+                        sz = 0
+                    if sz > 0:
+                        try:
+                            sub_sp, _, _ = parse_prop_spans(pk.names, bytes(seg[q : q + sz]))
+                            comb_spans = [(ps2, pe2) for sn, ps2, pe2 in sub_sp if sn.lower() == "combinaison"]
+                            if len(comb_spans) == 6:
+                                vals = [seg[q + pe2 - 1] for _, pe2 in comb_spans]
+                                compacted = [v for v in vals if v != 0] + [0] * vals.count(0)
+                                if compacted != vals:
+                                    for (_, pe2), nv in zip(comb_spans, compacted):
+                                        seg[q + pe2 - 1] = nv
+                                    replacements[idx_s] = bytes(seg)
+                                    lock_fixed += 1
+                        except Exception:
+                            pass
+
+        if cls_low == "ecoopinteractvolume":
             # Classify SCDA CoopInteraction (omitted = 0 DualRappellingUpStart):
             # - 4: Back-to-Back Climb -> remap to 0, Limit=404.25 sentinel, Tag=SCDA_B2B_Climb
             # - 0: Real Dual Rappelling -> ensure Limit >= 350.0, drop bAlignAtCenter
@@ -1693,10 +1865,9 @@ def patch_scda_level_actors(pk, parsed_pkgs):
                     pk.ensure_name("SCDA_B2B_Climb", 0x00070010),
                 )
                 coopvol_fixed += 1
-        elif cls_low in ct_npc_meshes:
-            # Remap EAIGenericNPC -> EchelonCharacter.ENorthKoreanSoldier and bind native
-            # CT CoopNPC skeletal meshes + CT weapons across all 4 NPC classes so
-            # EAIPawn.InitAnims links CT MeshAnimations instead of SCDA skeletons/anims.
+        elif cls_low in ct_npc_meshes or cls_low == "eexperienced":
+            # Remap EAIGenericNPC -> EchelonCharacter.ENorthKoreanSoldier so it inherits CT
+            # InitAnims/AI defaults, while preserving authentic SCDA NPC SkeletalMeshes.
             if cls_low == "eaigenericnpc" and e["cls"] < 0:
                 old_cls = pk.imps[-e["cls"] - 1]
                 e["cls"] = _ensure_import(
@@ -1708,16 +1879,22 @@ def patch_scda_level_actors(pk, parsed_pkgs):
                 )
                 npc_class_fixed += 1
 
-            npc_mesh_ref = ct_npc_meshes[cls_low]
-            drop_props.update(("mesh", "backupmesh", "anim", "dyninitialinventory"))
-            prefix += _encode_obj_prop(pk.ensure_name("Mesh", 0x00070010), npc_mesh_ref)
-            prefix += _encode_obj_prop(pk.ensure_name("BackupMesh", 0x00070010), npc_mesh_ref)
+            if "mesh" not in existing and cls_low in ct_npc_meshes:
+                npc_mesh_ref = ct_npc_meshes[cls_low]
+                prefix += _encode_obj_prop(pk.ensure_name("Mesh", 0x00070010), npc_mesh_ref)
+                prefix += _encode_obj_prop(pk.ensure_name("BackupMesh", 0x00070010), npc_mesh_ref)
             if cls_low != "ecivilian":
+                drop_props.add("dyninitialinventory")
                 inv_body = rp.write_ci(2) + rp.write_ci(ak_ref) + rp.write_ci(pya_ref)
                 prefix += rp.write_ci(pk.ensure_name("DynInitialInventory", 0x00070010)) + _encode_bytes_prop_size(9, inv_body)
             if "colflaghavok" not in existing:
                 prefix += rp.write_ci(pk.ensure_name("ColFlagHavok", 0x00070010)) + b"\x01\x03"
             npc_fixed += 1
+        elif cls_low == "esearchlight":
+            if "mesh" not in existing:
+                ing_pkg_imp = _ensure_import(pk, "Core", "Package", 0, "ingredients_skel")
+                cam_mesh_ref = _ensure_import(pk, "Engine", "SkeletalMesh", ing_pkg_imp, "SCX_WallCamera")
+                prefix += _encode_obj_prop(pk.ensure_name("Mesh", 0x00070010), cam_mesh_ref)
         elif cls_low == "emusic":
             def _read_obj_ref(p_start, p_end):
                 q = sf_end + p_start
@@ -1853,47 +2030,161 @@ def patch_scda_level_actors(pk, parsed_pkgs):
                             body += rp.write_ci(ref)
                         replacements[idx_s] = rp.write_ci(prop_nm_idx) + _encode_bytes_prop_size(9, bytes(body))
         elif cls_low == "echelonlevelinfo":
-            # SCDA EchelonLevelInfo.BarkEvents has an ArrayProperty byte-size that desyncs
-            # CT PC's SerializeTaggedProperties. Strip BarkEvents and resume at the first
-            # valid post-BarkEvents property that parses cleanly to EOF.
+            # SCDA EchelonLevelInfo.BarkEvents has ArrayProperty byte-sizes that desync CT PC's
+            # SerializeTaggedProperties, and some maps also have Patrols / Cinematics ArrayProperty
+            # byte-size headers off by a few bytes relative to their walked struct elements.
+            # Strip BarkEvents cleanly by jumping to the exact start of Patterns, then walk and
+            # repair any desynced ArrayProperty byte-size headers through the None terminator.
             be_span = next(((s, pe_b) for nm, s, pe_b in spans if nm.lower() == "barkevents"), None)
             if be_span is not None:
-                _VALID_AFTER_BARK = {
-                    "patterns", "specialeventanims", "specialeventanimsplayer",
-                    "alertlevelcooldownperiod", "dynamicevents", "eaizones",
-                    "cameralocationdynamic", "cameralocationtop", "cameralocationfront",
-                    "cameralocationside", "camerarotationdynamic", "visiblegroups",
-                    "bisenabled", "lastvaluecalculated", "level", "physicsvolume",
-                    "tag", "region", "materstateinterpol",
-                }
-                bs, be_end = be_span
-                resume_off = None
-                for cand in range(sf_end + be_end - 64, len(d)):
-                    try:
-                        sp2, pe2, _ = parse_prop_spans(pk.names, d[cand:])
-                        if cand + pe2 == len(d) and sp2 and sp2[0][0].lower() in _VALID_AFTER_BARK and not any(nm.startswith("StaticMeshInstance") for nm, _, _ in sp2):
-                            resume_off = cand
+                bs, _ = be_span
+                base_head = bytes(d[: sf_end + bs])
+                pat_ni = next((i for i, (n, _) in enumerate(pk.names) if n.lower() == "patterns"), None)
+                none_ni = next((i for i, (n, _) in enumerate(pk.names) if n == "None"), None)
+                patterns_off = None
+                if pat_ni is not None:
+                    ni_bytes = rp.write_ci(pat_ni)
+                    search_pos = sf_end + bs
+                    while True:
+                        idx_p = d.find(ni_bytes, search_pos)
+                        if idx_p < 0:
                             break
-                    except Exception:
-                        pass
-                if resume_off is not None:
-                    e["data"] = bytes(d[: sf_end + bs]) + bytes(d[resume_off:])
-                    e["ssz"] = len(e["data"])
-                    d = e["data"]
-                    spans, none_start, _ = parse_prop_spans(pk.names, d[sf_end:])
-                    existing = {nm.lower() for nm, _, _ in spans}
+                        after_p = idx_p + len(ni_bytes)
+                        if after_p < len(d) and (d[after_p] & 0x0F) == 9:
+                            patterns_off = idx_p
+                            break
+                        search_pos = idx_p + 1
+                if patterns_off is not None and none_ni is not None:
+                    cur_tail = bytearray()
+                    cur = patterns_off
+                    while cur < len(d):
+                        prop_start = cur
+                        n_idx, q = rp.read_ci(d, cur)
+                        nm_p = pk.name_str(n_idx)
+                        if nm_p == "None":
+                            cur_tail += d[prop_start:q]
+                            cur = q
+                            break
+                        info = d[q]
+                        q += 1
+                        pt = info & 0x0F
+                        sbits = (info >> 4) & 7
+                        is_arr = (info & 0x80) != 0
+                        if pt == 10:
+                            _, q = rp.read_ci(d, q)
+                        if sbits == 0:
+                            sz = 1
+                        elif sbits == 1:
+                            sz = 2
+                        elif sbits == 2:
+                            sz = 4
+                        elif sbits == 3:
+                            sz = 12
+                        elif sbits == 4:
+                            sz = 16
+                        elif sbits == 5:
+                            sz = d[q]
+                            q += 1
+                        elif sbits == 6:
+                            sz = struct.unpack_from("<H", d, q)[0]
+                            q += 2
+                        elif sbits == 7:
+                            sz = struct.unpack_from("<I", d, q)[0]
+                            q += 4
+                        else:
+                            break
+                        if is_arr and pt != 3:
+                            b0 = d[q]
+                            q += 1
+                            if b0 & 0x80:
+                                q += 1 if not (b0 & 0x40) else 3
+                        val_start = q
+                        val_sz = 0 if pt == 3 else sz
+                        if pt == 9 and nm_p.lower() in ("patterns", "patrols", "dynamicevents", "cinematics"):
+                            repaired_arr = None
+                            try:
+                                cnt, cq = rp.read_ci(d, val_start)
+                                w = cq
+                                for _ in range(cnt):
+                                    _, pe_i, _ = parse_prop_spans(pk.names, d[w:])
+                                    w += pe_i
+                                actual_sz = w - val_start
+                                if actual_sz != sz:
+                                    repaired_arr = (
+                                        rp.write_ci(n_idx) + _encode_bytes_prop_size(9, d[val_start:w]),
+                                        w,
+                                    )
+                            except Exception:
+                                repaired_arr = None
+                            if repaired_arr is not None:
+                                cur_tail += repaired_arr[0]
+                                cur = repaired_arr[1]
+                                continue
+                        cur_tail += d[prop_start : val_start + val_sz]
+                        cur = val_start + val_sz
+                    if cur_tail:
+                        rebuilt_li = base_head + bytes(cur_tail)
+                        try:
+                            sp_chk, pe_chk, none_chk = parse_prop_spans(pk.names, rebuilt_li[sf_end:])
+                            has_type0 = False
+                            for _, ps_c, _ in sp_chk:
+                                _, qc = rp.read_ci(rebuilt_li[sf_end + ps_c :], 0)
+                                if (rebuilt_li[sf_end + ps_c + qc] & 0x0F) == 0:
+                                    has_type0 = True
+                                    break
+                            if sf_end + pe_chk == len(rebuilt_li) and not has_type0:
+                                e["data"] = rebuilt_li
+                                e["ssz"] = len(rebuilt_li)
+                                d = e["data"]
+                                spans, none_start = sp_chk, none_chk
+                                existing = {nm.lower() for nm, _, _ in spans}
+                        except Exception:
+                            pass
 
-        # Add CT-PC ColLocation / ColRotation from existing Location / Rotation if missing
+        npc_bark_classes = (
+            "eaigenericnpc",
+            "eexperienced",
+            "edisplacesoldier",
+            "eelite",
+            "ecivilian",
+            "enorthkoreansoldier",
+            "einexperienced",
+        )
+        if cls_low in npc_bark_classes:
+            for idx_s, (nm, p_start, p_end) in enumerate(spans):
+                if nm.lower() == "barkbank" and (p_end - p_start) >= 3:
+                    seg = bytearray(d[sf_end + p_start : sf_end + p_end])
+                    if seg[-1] >= 9:
+                        seg[-1] = 7  # BC_UsaExp (CT BarkClasses 0..8)
+                        replacements[idx_s] = bytes(seg)
+                        bark_fixed += 1
+
+        # Add CT-PC ColLocation / ColRotation from existing Location / Rotation if missing.
+        # SCDA guards are EExperienced (and the other NPC classes below). They ship
+        # Location and ColFlagHavok but no ColLocation; retail soldiers have both,
+        # and a grab/touch reads the missing collision fields.
+        npc_col_classes = (
+            "eaigenericnpc", "eexperienced", "edisplacesoldier", "eelite", "ecivilian",
+            "enorthkoreansoldier",
+        )
+        zero_rot_classes = npc_col_classes + ("navmeshactor",)
         if cls_low in ("ekeycard", "ecardreader", "ecoopsuccessvolume", "evolume",
-                       "egameplayobjectpickup", "ecustomobjectiveinteraction", "eaigenericnpc"):
+                       "ecoopinteractvolume", "navmeshactor", "eaivolume",
+                       "egameplayobjectpickup", "ecustomobjectiveinteraction") or cls_low in npc_col_classes:
+            saw_rotation = False
             for nm, p_start, p_end in spans:
                 nl = nm.lower()
                 if nl == "location" and "collocation" not in existing:
                     prefix += _clone_struct_prop(pk, d[sf_end + p_start : sf_end + p_end], "ColLocation")
                     col_fixed += 1
-                elif nl == "rotation" and "colrotation" not in existing:
-                    prefix += _clone_struct_prop(pk, d[sf_end + p_start : sf_end + p_end], "ColRotation")
-                    col_fixed += 1
+                elif nl == "rotation":
+                    saw_rotation = True
+                    if "colrotation" not in existing:
+                        prefix += _clone_struct_prop(pk, d[sf_end + p_start : sf_end + p_end], "ColRotation")
+                        col_fixed += 1
+            if cls_low in zero_rot_classes and "colrotation" not in existing and not saw_rotation:
+                prefix += _encode_zero_rotator(pk, "ColRotation")
+                col_fixed += 1
 
         if prefix or drop_props or replacements:
             rebuilt = bytearray()
@@ -1908,11 +2199,12 @@ def patch_scda_level_actors(pk, parsed_pkgs):
             e["data"] = bytes(d[:sf_end]) + bytes(prefix) + bytes(rebuilt)
             e["ssz"] = len(e["data"])
 
-    if any((keycard_fixed, cardreader_fixed, coopvol_fixed, npc_fixed, npc_class_fixed, music_fixed, pstart_fixed, speech_fixed, col_fixed)):
+    if any((keycard_fixed, cardreader_fixed, coopvol_fixed, npc_fixed, npc_class_fixed, music_fixed, pstart_fixed, speech_fixed, col_fixed, bark_fixed, behavior_fixed, strtype_fixed, lock_fixed)):
         print(
             f"  patched level actors: keycards={keycard_fixed}, cardreaders={cardreader_fixed}, "
             f"coopvols={coopvol_fixed}, npcs={npc_fixed} (class={npc_class_fixed}), "
-            f"music={music_fixed}, pstarts={pstart_fixed}, speech={speech_fixed}, col={col_fixed}"
+            f"music={music_fixed}, pstarts={pstart_fixed}, speech={speech_fixed}, col={col_fixed}, bark={bark_fixed}, "
+            f"beh={behavior_fixed}, str={strtype_fixed}, lock={lock_fixed}"
         )
 
 
@@ -2057,22 +2349,120 @@ def convert_map(map_name, out_name, stage=False, stage_dir=None):
         if is_scl:
             patch_scda_level_actors(pk, parsed_pkgs)
         if r == "echelonpattern":
+            # NOTE: cut maps (x01_coop_ice_c, x01_coop_ice_d, x03_coop_kin_f)
+            # never received a pattern class in the source game — there is no
+            # vx01_coop_ice_c/vx01_coop_ice_d/vx03_coop_kin_f class to rename.
+            # Do NOT fall back to a campaign-sibling's class: its tables don't
+            # match the cut map's level data and the engine faults walking them.
+            # The game tolerates a missing pattern class (objectives no-op).
             vname = rename_variable_class(pk, map_name, out_name)
             print(f"  pattern variable class -> {vname}")
         if r == "x00_coop_actors_tex":
             strip_material_normals(pk, ("coop_player_a_all", "coop_player_a_flip"))
         default_anim_ref = None
-        if ext == ".ukx" and "npc" in r and "skel" in r and "npc" in parsed_pkgs and "npc" in pkg_renames:
-            npc_pk = parsed_pkgs["npc"][2]
-            has_2h = any(
-                npc_pk.exp_cls_name(e) == "MeshAnimation"
-                and npc_pk.name_str(e["nm"]).lower() == "npc_base2h_anims"
-                and e["ssz"] > 0
-                for e in npc_pk.exps
-            )
-            anim_nm = "npc_base2h_anims" if has_2h else "npc_base_anims"
-            npc_pkg_imp = _ensure_import(pk, "Core", "Package", 0, "npc")
-            default_anim_ref = _ensure_import(pk, "Engine", "MeshAnimation", npc_pkg_imp, anim_nm)
+        preconverted_bodies = None
+        if r == "npc" and ext == ".ukx":
+            # Merge retail CT guard MeshAnimations first (so CT AI clip names resolve)
+            # followed by SCDA's 64-bone NPC MeshAnimations.
+            extra_ct = []
+            if "npc.ukx" in retail.umd_entries:
+                _, off_u, sz_u, _ = retail.umd_entries["npc.ukx"]
+                with open(retail.umd_path, "rb") as uf:
+                    uf.seek(off_u)
+                    pk_ct_npc = PackageData(raw=uf.read(sz_u))
+                ct_want = {
+                    "genericset", "experienced", "inexperienced", "civilian",
+                    "dooranims", "flashlightanims", "kpadanims", "switchanims",
+                    "butnanims", "radianims", "srchanims",
+                }
+                for ce in pk_ct_npc.exps:
+                    if ce["data"] and pk_ct_npc.exp_cls_name(ce) == "MeshAnimation":
+                        if pk_ct_npc.name_str(ce["nm"]).lower() in ct_want:
+                            extra_ct.append((pk_ct_npc, ce))
+            ma_exps = [e for e in pk.exps if e["data"] and pk.exp_cls_name(e) == "MeshAnimation"]
+            prio = {"npc_base_anims": 0, "npc_base2h_anims": 1, "npc_combat1h_anims": 2, "npc_combat2h_anims": 3}
+            ma_exps.sort(key=lambda e: prio.get(pk.name_str(e["nm"]).lower(), 10))
+            merged_pc, merged_cnt = mc.merge_mesh_anims_pc(pk, ma_exps, extra_pc_sources=extra_ct)
+            if merged_pc is not None:
+                preconverted_bodies = {}
+                for e in ma_exps:
+                    if pk.name_str(e["nm"]).lower() in ("npc_base2h_anims", "npc_base_anims"):
+                        preconverted_bodies[e["idx"]] = merged_pc
+            # Also publish the retail sets under their own names. InitAnims and
+            # the class defaults ask for Experienced / GenericSet, which the
+            # merged npc_base2h object does not answer.
+            template = next((e for e in ma_exps if e["data"]), None)
+            if template is not None and extra_ct:
+                if preconverted_bodies is None:
+                    preconverted_bodies = {}
+                by_name = {}
+                for e in pk.exps:
+                    if pk.exp_cls_name(e) == "MeshAnimation":
+                        by_name.setdefault(pk.name_str(e["nm"]).lower(), e)
+                added = 0
+                filled = 0
+                for src_pk, ce in extra_ct:
+                    nm = src_pk.name_str(ce["nm"])
+                    key = nm.lower()
+                    existing_exp = by_name.get(key)
+                    if existing_exp is not None and existing_exp["ssz"] > 0:
+                        continue
+                    body = mc.import_mesh_anim_pc(pk, src_pk, ce)
+                    if not body:
+                        continue
+                    if existing_exp is not None:
+                        existing_exp["data"] = body
+                        existing_exp["ssz"] = len(body)
+                        preconverted_bodies[existing_exp["idx"]] = body
+                        filled += 1
+                        continue
+                    new_idx = len(pk.exps) + 1
+                    nm_flags = src_pk.names[ce["nm"]][1] if 0 <= ce["nm"] < len(src_pk.names) else 0x00070010
+                    pk.exps.append({
+                        "idx": new_idx,
+                        "cls": template["cls"],
+                        "sup": template["sup"],
+                        "out": 0,
+                        "nm": pk.ensure_name(nm, nm_flags),
+                        "fl": template["fl"],
+                        "ssz": len(body),
+                        "soff": 0,
+                        "data": body,
+                    })
+                    preconverted_bodies[new_idx] = body
+                    by_name[key] = pk.exps[-1]
+                    added += 1
+                if added or filled:
+                    print(f"  npc: added {added} CT MeshAnimation exports, filled {filled} empty stubs")
+        if ext == ".ukx" and "npc" in r and "skel" in r:
+            # EPawn.InitAnims does not bind a set, and a null DefaultAnim leaves
+            # pawn+0x518 null: the mesh stays on the bind pose and the hit-bone
+            # trace (splintercell3.exe+0x41b81) faults. npc_base2h_anims is not
+            # the set the soldier class plays. Retail npc.Experienced is the
+            # same 64-bone skeleton and holds the wait/walk clips plus ShotStGUFd2.
+            # The import is created inside serialize_pkg, after "npc" is renamed
+            # to scda_<map>_npc. DefaultAnim must stay a retail npc.Experienced
+            # import or the mesh never gets an anim instance.
+            default_anim_ref = ("retail-npc-experienced", True)
+        elif ext == ".ukx" and r == "esam":
+            sb_exp = next((e for e in pk.exps if e["data"] and pk.exp_cls_name(e) == "MeshAnimation" and pk.name_str(e["nm"]).lower() == "sambase"), None)
+            if sb_exp is not None:
+                default_anim_ref = sb_exp["idx"]
+            else:
+                esam_imp = _ensure_import(pk, "Core", "Package", 0, "ESam")
+                default_anim_ref = _ensure_import(pk, "Engine", "MeshAnimation", esam_imp, "SamBase")
+        elif ext == ".ukx" and "ingredients_skel" in r:
+            ing_skel_imp = _ensure_import(pk, "Core", "Package", 0, "ingredients_skel")
+            wall_anim = _ensure_import(pk, "Engine", "MeshAnimation", ing_skel_imp, "SCX_WallCamera_Anims")
+            turret_anim = _ensure_import(pk, "Engine", "MeshAnimation", ing_skel_imp, "SCX_Turret_MK2_Anims")
+            def _ing_def_anim(mesh_nm):
+                low = mesh_nm.lower()
+                if "wallcamera" in low:
+                    return wall_anim
+                if "turret" in low:
+                    return turret_anim
+                return None
+            default_anim_ref = _ing_def_anim
         raw_out = serialize_pkg(
             pk,
             pkg_renames=pkg_renames,
@@ -2080,6 +2470,7 @@ def convert_map(map_name, out_name, stage=False, stage_dir=None):
             havok_payload=havok_payload if is_scl else None,
             retail=retail,
             default_anim_ref=default_anim_ref,
+            preconverted_bodies=preconverted_bodies,
         )
         with open(out_file, "wb") as f:
             f.write(raw_out)
@@ -2112,8 +2503,6 @@ def convert_map(map_name, out_name, stage=False, stage_dir=None):
             txt = re.sub(r"(?im)^Identity=\d+\s*$", f"Identity={scda_map_identity[map_name.lower()]}", txt)
         txt = re.sub(r"(?im)^Flag=Training\r?\n?", "", txt)
         txt = re.sub(r"(?im)(\|Training\b|\bTraining\|)", "", txt)
-        if "esam" in pkg_renames:
-            txt = re.sub(r"(?im)^SamMesh=ESam\.", f"SamMesh={pkg_renames['esam']}.", txt)
         with open(os.path.join(maps_out, f"{out_name}.ini"), "w", encoding="latin1", newline="\r\n") as f:
             f.write(txt)
 

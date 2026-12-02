@@ -223,7 +223,8 @@ def validate_skeletal_mesh_pc(pk, exp, errs):
 
 def validate_dir(conv_dir):
     retail = cp.RetailIndex()
-    ct_exe_bytes = open(os.path.join(REPO, "System", "splintercell3.exe"), "rb").read()
+    game_root = os.path.dirname(os.path.dirname(retail.umd_path))
+    ct_exe_bytes = open(os.path.join(game_root, "System", "splintercell3.exe"), "rb").read()
     conv_pkgs = {}  # stem_lower -> (path, ext, PackageData, raw)
     for root, _, files in os.walk(conv_dir):
         for fn in files:
@@ -238,6 +239,10 @@ def validate_dir(conv_dir):
     conv_export_sets = {}
     for stem, (_, _, pk, _) in conv_pkgs.items():
         conv_export_sets[stem] = {pk.ref_path(e["idx"]).lower() for e in pk.exps} | {pk.name_str(e["nm"]).lower() for e in pk.exps}
+    scda_cls_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "SCDA_Coop_Maps", "pack_staging", "System", "SCDA_Classes.u")
+    if "scda_classes" not in conv_export_sets and os.path.isfile(scda_cls_path):
+        scda_pk = cp.PackageData(raw=open(scda_cls_path, "rb").read())
+        conv_export_sets["scda_classes"] = {scda_pk.ref_path(e["idx"]).lower() for e in scda_pk.exps} | {scda_pk.name_str(e["nm"]).lower() for e in scda_pk.exps}
 
     total_errs = []
     tex_ok = sm_ok = mod_ok = anim_ok = skel_ok = pkg_ok = 0
@@ -322,7 +327,7 @@ def validate_dir(conv_dir):
             if len(rpkg) > 63:
                 errs.append(f"Root pkg name > 63 chars: {rpkg}")
             if im["out"] == 0 and pk.name_str(im["cc"]).lower() == "package":
-                if rpkg not in conv_pkgs and retail.has_retail_pkg(rpkg) is None:
+                if rpkg not in conv_pkgs and rpkg not in conv_export_sets and retail.has_retail_pkg(rpkg) is None:
                     errs.append(f"Missing external package: {rpkg}")
                 continue
             full_p = pk.ref_path(-(i + 1)).lower()

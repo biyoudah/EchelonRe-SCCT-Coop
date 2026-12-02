@@ -8,13 +8,19 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <d3d9.h>
+#include <dinput.h>
 #include <bcrypt.h>
 #include <intrin.h>
 #include <mmsystem.h>
 #include <winhttp.h>
+#include <werapi.h>
+#pragma comment(lib, "wer.lib")
+#pragma comment(lib, "dinput8.lib")
+#pragma comment(lib, "dxguid.lib")
 #include "voice_audio.h"
 
 #include "scda_hooks.h"
+#include "scda_gameplay.h"
 #include "transport.h"
 
 #include <MinHook.h>
@@ -34,6 +40,11 @@
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
+
+// Test-mode virtual keyboard state, shared between dllmain.cpp and scda_hooks.cpp.
+// Set by auto-lobby thread and KEY_TAP pipe handler; OR'd into DirectInput
+// GetDeviceState/GetDeviceData by the DI8 hook.
+volatile BYTE g_vk_state[256]{};
 
 namespace {
 
@@ -142,9 +153,191 @@ CreateMutexAFn g_CreateMutexA = nullptr;
 Direct3DCreate9Fn g_Direct3DCreate9 = nullptr;
 Direct3DCreate9ExFn g_Direct3DCreate9Ex = nullptr;
 
-constexpr uint32_t kD3DPoolDefault = 0;
-constexpr uint32_t kD3DPoolManaged = 1;
-constexpr DWORD kD3DUsageDynamic = 0x00000200u;
+// DirectInput 8 virtual-keyboard injection for test automation.
+// Chaos Theory reads input via IDirectInputDevice8::GetDeviceState, ignoring
+// PostMessageW(WM_KEYDOWN). We intercept the keyboard device's GetDeviceState
+// and OR in pending keys from g_vk_state[], cleared atomically after each read.
+using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+using GetFocusFn = HWND(WINAPI*)();
+using GetKeyStateFn = SHORT(WINAPI*)(int);
+using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+DirectInput8CreateFn g_OrigDirectInput8Create = nullptr;
+GetFocusFn g_orig_get_focus = nullptr;
+GetKeyStateFn g_orig_get_key_state = nullptr;
+GetAsyncKeyStateFn g_orig_get_async_key_state = nullptr;
+HWND g_test_game_hwnd = nullptr;
+static LONG g_di_kbd_hooked = 0;
+
+int DikToVk(int dik) {
+    switch (dik) {
+        case 1: return VK_ESCAPE;
+        case 28: return VK_RETURN;
+        case 57: return VK_SPACE;
+        case 156: return VK_RETURN;
+        case 199: return VK_HOME;
+        case 200: return VK_UP;
+        case 201: return VK_PRIOR;
+        case 203: return VK_LEFT;
+        case 205: return VK_RIGHT;
+        case 207: return VK_END;
+        case 208: return VK_DOWN;
+        case 209: return VK_NEXT;
+        case 210: return VK_INSERT;
+        case 211: return VK_DELETE;
+        default: break;
+    }
+    if (dik > 0 && dik < 0x80) {
+        return static_cast<int>(MapVirtualKeyW(static_cast<UINT>(dik), MAPVK_VSC_TO_VK));
+    }
+    if (dik >= 0x80 && dik < 256) {
+        return static_cast<int>(MapVirtualKeyW(0xE000u | static_cast<UINT>(dik & 0x7F), MAPVK_VSC_TO_VK));
+    }
+    return 0;
+}
+
+bool IsTestVkDown(int vk) {
+    if (vk <= 0 || vk >= 256) {
+        return false;
+    }
+    for (int dik = 1; dik < 256; ++dik) {
+        if (g_vk_state[dik] != 0 && DikToVk(dik) == vk) {
+            return true;
+        }
+    }
+    return false;
+}
+
+HWND WINAPI Hook_GetFocus() {
+    HWND cur = g_orig_get_focus ? g_orig_get_focus() : nullptr;
+    if (g_test_game_hwnd != nullptr && IsWindow(g_test_game_hwnd)) {
+        const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+        if (ret >= kExpectedBase && ret < kExpectedBase + 0x00800000u) {
+            return g_test_game_hwnd;
+        }
+    }
+    return cur;
+}
+
+SHORT WINAPI Hook_GetKeyState(int nVirtKey) {
+    SHORT st = g_orig_get_key_state ? g_orig_get_key_state(nVirtKey) : 0;
+    if (IsTestVkDown(nVirtKey)) {
+        st = static_cast<SHORT>(st | 0x8000);
+    }
+    return st;
+}
+
+SHORT WINAPI Hook_GetAsyncKeyState(int vKey) {
+    SHORT st = g_orig_get_async_key_state ? g_orig_get_async_key_state(vKey) : 0;
+    if (IsTestVkDown(vKey)) {
+        st = static_cast<SHORT>(st | 0x8001);
+    }
+    return st;
+}
+
+// We intercept DirectInput8Create, then intercept IDirectInput8::CreateDevice
+// (vtable slot 3) to capture the keyboard device, then hook its GetDeviceState
+// (slot 9) and GetDeviceData (slot 10).
+
+static HRESULT STDMETHODCALLTYPE _KbdGetDeviceState(void* dev, DWORD cb, LPVOID data) {
+    // Call through the saved original (stored at a known offset — we use a static).
+    // We need to find the original vtable entry. We store it when hooking.
+    // For now, return DI_OK with keys OR'd from g_vk_state.
+    (void)dev;
+    if (cb == 256 && data) {
+        BYTE* keys = (BYTE*)data;
+        memset(keys, 0, 256);
+        for (int i = 0; i < 256; ++i) {
+            BYTE v = (BYTE)InterlockedExchange8((volatile CHAR*)&g_vk_state[i], 0);
+            if (v) keys[i] = 0x80;
+        }
+        return DI_OK;
+    }
+    return DIERR_INVALIDPARAM;
+}
+
+// Trampoline: we patch the keyboard device vtable. Store original entries here.
+static void* g_kbd_vt_orig[2] = {nullptr, nullptr}; // [0]=GetDeviceState, [1]=GetDeviceData
+static void* g_di8_vt3_orig = nullptr;  // IDirectInput8::CreateDevice original
+static HRESULT STDMETHODCALLTYPE _KbdGetDeviceStateTramp(void* dev, DWORD cb, LPVOID data) {
+    using Fn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPVOID);
+    Fn orig = (Fn)g_kbd_vt_orig[0];
+    HRESULT hr = orig ? orig(dev, cb, data) : DI_OK;
+    if (SUCCEEDED(hr) && cb == 256 && data) {
+        BYTE* keys = (BYTE*)data;
+        for (int i = 0; i < 256; ++i) {
+            if (g_vk_state[i]) keys[i] = 0x80;
+        }
+    }
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE _KbdGetDeviceDataTramp(void* dev, DWORD cbObj, LPDIDEVICEOBJECTDATA rgdod,
+                                                          LPDWORD pdwInOut, DWORD flags) {
+    using Fn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPDIDEVICEOBJECTDATA, LPDWORD, DWORD);
+    Fn orig = (Fn)g_kbd_vt_orig[1];
+    const DWORD cap = pdwInOut ? *pdwInOut : 0;
+    HRESULT hr = orig ? orig(dev, cbObj, rgdod, pdwInOut, flags) : DI_OK;
+    if (FAILED(hr) || !rgdod || !pdwInOut || cbObj < sizeof(DIDEVICEOBJECTDATA)) {
+        return hr;
+    }
+    static BYTE s_seen[256]{};
+    DWORD used = *pdwInOut;
+    for (DWORD i = 0; i < 256; ++i) {
+        const BYTE down = g_vk_state[i] ? 1 : 0;
+        if (down && !s_seen[i] && used < cap) {
+            rgdod[used].dwOfs = i;
+            rgdod[used].dwData = 0x80;
+            rgdod[used].dwTimeStamp = GetTickCount();
+            rgdod[used].dwSequence = 0;
+            rgdod[used].uAppData = 0;
+            ++used;
+        }
+        s_seen[i] = down;
+    }
+    *pdwInOut = used;
+    return hr;
+}
+
+void Logf(const char* fmt, ...);
+
+// Intercept IDirectInput8::CreateDevice (vtable[3]) to catch keyboard device creation.
+static HRESULT STDMETHODCALLTYPE _DI8CreateDeviceHook(void* di8, REFGUID rguid,
+                                                       LPDIRECTINPUTDEVICE8A* devOut, LPUNKNOWN unk) {
+    using Fn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, LPDIRECTINPUTDEVICE8A*, LPUNKNOWN);
+    Fn orig = (Fn)g_di8_vt3_orig;
+    HRESULT hr = orig(di8, rguid, devOut, unk);
+    if (SUCCEEDED(hr) && devOut && *devOut && rguid == GUID_SysKeyboard &&
+        !InterlockedCompareExchange(&g_di_kbd_hooked, 1, 0)) {
+        void** kvt = *(void***)(*devOut);
+        DWORD oldProt = 0;
+        if (VirtualProtect(&kvt[9], 2 * sizeof(void*), PAGE_READWRITE, &oldProt)) {
+            g_kbd_vt_orig[0] = kvt[9];
+            g_kbd_vt_orig[1] = kvt[10];
+            kvt[9] = (void*)&_KbdGetDeviceStateTramp;
+            kvt[10] = (void*)&_KbdGetDeviceDataTramp;
+            VirtualProtect(&kvt[9], 2 * sizeof(void*), oldProt, &oldProt);
+            Logf("heure=0 pid=%lu dir=etat local=- pair=- len=0 hex= seq=0 tronque=0 note=di_keyboard_hooked",
+                 GetCurrentProcessId());
+        }
+    }
+    return hr;
+}
+
+// Hook DirectInput8Create to intercept the IDirectInput8 instance.
+static HRESULT WINAPI _DI8CreateHook(HINSTANCE hinst, DWORD ver, REFIID riid, LPVOID* out, LPUNKNOWN unk) {
+    HRESULT hr = g_OrigDirectInput8Create(hinst, ver, riid, out, unk);
+    if (SUCCEEDED(hr) && out && *out && !g_di_kbd_hooked) {
+        // Hook IDirectInput8::CreateDevice (vtable slot 3) so we can catch
+        // keyboard device creation.
+        void** vt = *(void***)(*out);
+        g_di8_vt3_orig = vt[3];
+        DWORD oldProt = 0;
+        if (VirtualProtect(&vt[3], sizeof(void*), PAGE_READWRITE, &oldProt)) {
+            vt[3] = (void*)&_DI8CreateDeviceHook;
+            VirtualProtect(&vt[3], sizeof(void*), oldProt, &oldProt);
+        }
+    }
+    return hr;
+}
 
 using CreateDeviceFn = HRESULT(__stdcall*)(void*, UINT, UINT, HWND, DWORD, void*, void**);
 using CreateTextureFn = HRESULT(__stdcall*)(void*, UINT, UINT, UINT, DWORD, UINT, uint32_t, void**, HANDLE*);
@@ -153,6 +346,13 @@ using CreateCubeTextureFn = HRESULT(__stdcall*)(void*, UINT, UINT, DWORD, UINT, 
 using CreateVertexBufferFn = HRESULT(__stdcall*)(void*, UINT, DWORD, DWORD, uint32_t, void**, HANDLE*);
 using CreateIndexBufferFn = HRESULT(__stdcall*)(void*, UINT, DWORD, UINT, uint32_t, void**, HANDLE*);
 
+// D3D9Ex (Direct3DCreate9Ex) rejects D3DPOOL_MANAGED. The menu texture loader
+// still asks for pool 1, then LockRect's the out-pointer at exe+0x38D015.
+// A failed create leaves that pointer null. Default+dynamic is lockable on Ex.
+constexpr uint32_t kD3DPoolDefault = 0;
+constexpr uint32_t kD3DPoolManaged = 1;
+constexpr DWORD kD3DUsageDynamic = 0x00000200u;
+
 CreateDeviceFn g_CreateDevice = nullptr;
 CreateTextureFn g_CreateTexture = nullptr;
 CreateVolumeTextureFn g_CreateVolumeTexture = nullptr;
@@ -160,48 +360,40 @@ CreateCubeTextureFn g_CreateCubeTexture = nullptr;
 CreateVertexBufferFn g_CreateVertexBuffer = nullptr;
 CreateIndexBufferFn g_CreateIndexBuffer = nullptr;
 
-HRESULT __stdcall Hook_CreateTexture(void* dev, UINT width, UINT height, UINT levels, DWORD usage, UINT fmt,
-                                     uint32_t pool, void** ppTex, HANDLE* pShared) {
+void RewriteManagedPool(uint32_t& pool, DWORD& usage) {
     if (pool == kD3DPoolManaged) {
         pool = kD3DPoolDefault;
         usage |= kD3DUsageDynamic;
     }
+}
+
+HRESULT __stdcall Hook_CreateTexture(void* dev, UINT width, UINT height, UINT levels, DWORD usage, UINT fmt,
+                                     uint32_t pool, void** ppTex, HANDLE* pShared) {
+    RewriteManagedPool(pool, usage);
     return g_CreateTexture(dev, width, height, levels, usage, fmt, pool, ppTex, pShared);
 }
 
 HRESULT __stdcall Hook_CreateVolumeTexture(void* dev, UINT width, UINT height, UINT depth, UINT levels, DWORD usage,
                                            UINT fmt, uint32_t pool, void** ppVol, HANDLE* pShared) {
-    if (pool == kD3DPoolManaged) {
-        pool = kD3DPoolDefault;
-        usage |= kD3DUsageDynamic;
-    }
+    RewriteManagedPool(pool, usage);
     return g_CreateVolumeTexture(dev, width, height, depth, levels, usage, fmt, pool, ppVol, pShared);
 }
 
 HRESULT __stdcall Hook_CreateCubeTexture(void* dev, UINT edge, UINT levels, DWORD usage, UINT fmt, uint32_t pool,
                                          void** ppCube, HANDLE* pShared) {
-    if (pool == kD3DPoolManaged) {
-        pool = kD3DPoolDefault;
-        usage |= kD3DUsageDynamic;
-    }
+    RewriteManagedPool(pool, usage);
     return g_CreateCubeTexture(dev, edge, levels, usage, fmt, pool, ppCube, pShared);
 }
 
 HRESULT __stdcall Hook_CreateVertexBuffer(void* dev, UINT length, DWORD usage, DWORD fvf, uint32_t pool, void** ppVB,
                                           HANDLE* pShared) {
-    if (pool == kD3DPoolManaged) {
-        pool = kD3DPoolDefault;
-        usage |= kD3DUsageDynamic;
-    }
+    RewriteManagedPool(pool, usage);
     return g_CreateVertexBuffer(dev, length, usage, fvf, pool, ppVB, pShared);
 }
 
 HRESULT __stdcall Hook_CreateIndexBuffer(void* dev, UINT length, DWORD usage, UINT fmt, uint32_t pool, void** ppIB,
                                          HANDLE* pShared) {
-    if (pool == kD3DPoolManaged) {
-        pool = kD3DPoolDefault;
-        usage |= kD3DUsageDynamic;
-    }
+    RewriteManagedPool(pool, usage);
     return g_CreateIndexBuffer(dev, length, usage, fmt, pool, ppIB, pShared);
 }
 
@@ -276,6 +468,7 @@ void SaveBackBufferBmp(IDirect3DDevice9* dev, const wchar_t* path) {
 }
 
 void Logf(const char* fmt, ...);
+void PollPawnSpawnedTelemetry();
 
 static bool s_time_period_active = false;
 
@@ -351,11 +544,127 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, c
             s_next_frame.QuadPart = now_qpc.QuadPart + frame_ticks;
         }
     }
+    static int s_tm = -1;
+    if (s_tm < 0) {
+        char buf[8]{};
+        s_tm = (GetEnvironmentVariableA("SCCT_TEST_MODE", buf, sizeof(buf)) == 1 && buf[0] == '1') ? 1 : 0;
+    }
+    if (s_tm == 1) {
+        static uint64_t s_fps_t0 = GetTickCount64();
+        static uint32_t s_fps_frames = 0;
+        ++s_fps_frames;
+        const uint64_t now = GetTickCount64();
+        if (now - s_fps_t0 >= 5000) {
+            const double avg = (s_fps_frames * 1000.0) / static_cast<double>(now - s_fps_t0);
+            char extra[96]{};
+            std::snprintf(extra, sizeof(extra), "\"avg\":%.1f,\"frames\":%lu", avg,
+                          static_cast<unsigned long>(s_fps_frames));
+            ScdaEmitTestJsonl("fps_sample", extra);
+            s_fps_t0 = now;
+            s_fps_frames = 0;
+        }
+        PollPawnSpawnedTelemetry();
+        wchar_t cap_path[MAX_PATH]{};
+        if (ScdaConsumeCapturePath(cap_path, MAX_PATH)) {
+            SaveBackBufferBmp(dev, cap_path);
+        }
+    }
     return g_Present(dev, src, dst, hWnd, dirty);
+}
+
+struct ForcedRect {
+    bool enabled = false;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+ForcedRect g_forced_rect;
+
+void InitForcedRect() {
+    static bool initialized = false;
+    if (initialized) {
+        return;
+    }
+    initialized = true;
+    char buf[64]{};
+    const DWORD n = GetEnvironmentVariableA("SCCT_WINDOW_RECT", buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) {
+        int x = 0, y = 0, w = 0, h = 0;
+        if (std::sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) == 4 && w > 0 && h > 0) {
+            g_forced_rect = {true, x, y, w, h};
+        }
+    }
+}
+
+void ApplyForcedWindowPos(HWND hwnd) {
+    if (!g_forced_rect.enabled || hwnd == nullptr || !IsWindow(hwnd)) {
+        return;
+    }
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style = (style & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) |
+            WS_POPUP | WS_VISIBLE;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    SetWindowPos(hwnd, HWND_TOP, g_forced_rect.x, g_forced_rect.y, g_forced_rect.w, g_forced_rect.h,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void ApplyForcedWindowedPP(D3DPRESENT_PARAMETERS* dpp, HWND focusHwnd) {
+    if (!g_forced_rect.enabled || dpp == nullptr) {
+        return;
+    }
+    dpp->Windowed = TRUE;
+    dpp->FullScreen_RefreshRateInHz = 0;
+    dpp->SwapEffect = D3DSWAPEFFECT_DISCARD;
+    ApplyForcedWindowPos(dpp->hDeviceWindow ? dpp->hDeviceWindow : focusHwnd);
+}
+
+using ResetFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+ResetFn g_Reset = nullptr;
+
+HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pPresentationParameters) {
+    ApplyForcedWindowedPP(pPresentationParameters, nullptr);
+    const HRESULT hr = g_Reset(dev, pPresentationParameters);
+    if (SUCCEEDED(hr) && pPresentationParameters != nullptr && pPresentationParameters->hDeviceWindow != nullptr) {
+        ApplyForcedWindowPos(pPresentationParameters->hDeviceWindow);
+    }
+    return hr;
+}
+
+WNDPROC g_orig_game_wndproc = nullptr;
+
+LRESULT CALLBACK MultiInstanceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_forced_rect.enabled && msg == WM_WINDOWPOSCHANGING && lParam != 0) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+        if ((wp->flags & SWP_NOMOVE) == 0) {
+            wp->x = g_forced_rect.x;
+            wp->y = g_forced_rect.y;
+        }
+        if ((wp->flags & SWP_NOSIZE) == 0) {
+            wp->cx = g_forced_rect.w;
+            wp->cy = g_forced_rect.h;
+        }
+    }
+    if (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) {
+        return 0;
+    }
+    if (msg == WM_ACTIVATEAPP && wParam == FALSE) {
+        return 0;
+    }
+    if (msg == WM_KILLFOCUS) {
+        return 0;
+    }
+    if (msg == WM_NCACTIVATE && wParam == FALSE) {
+        return TRUE;
+    }
+    return IsWindowUnicode(hwnd) ? CallWindowProcW(g_orig_game_wndproc, hwnd, msg, wParam, lParam)
+                                 : CallWindowProcA(g_orig_game_wndproc, hwnd, msg, wParam, lParam);
 }
 
 HRESULT __stdcall Hook_CreateDevice(void* d3d, UINT adapter, UINT devType, HWND focusHwnd, DWORD behaviorFlags,
                                     void* pp, void** ppReturnedDevice) {
+    InitForcedRect();
+    ApplyForcedWindowedPP(reinterpret_cast<D3DPRESENT_PARAMETERS*>(pp), focusHwnd);
     const HRESULT hr = g_CreateDevice(d3d, adapter, devType, focusHwnd, behaviorFlags, pp, ppReturnedDevice);
     if (SUCCEEDED(hr) && ppReturnedDevice != nullptr && *ppReturnedDevice != nullptr) {
         static LONG dev_hooks_done = 0;
@@ -382,11 +691,33 @@ HRESULT __stdcall Hook_CreateDevice(void* d3d, UINT adapter, UINT devType, HWND 
                         MH_EnableHook(vtbl[s.idx]);
                     }
                 }
+                if (vtbl[16] != nullptr &&
+                    MH_CreateHook(vtbl[16], reinterpret_cast<void*>(&Hook_Reset),
+                                  reinterpret_cast<void**>(&g_Reset)) == MH_OK) {
+                    MH_EnableHook(vtbl[16]);
+                }
                 if (vtbl[17] != nullptr &&
                     MH_CreateHook(vtbl[17], reinterpret_cast<void*>(&Hook_Present),
                                   reinterpret_cast<void**>(&g_Present)) == MH_OK) {
                     MH_EnableHook(vtbl[17]);
                 }
+            }
+            HWND dev_hwnd = focusHwnd;
+            if (dev_hwnd == nullptr && pp != nullptr) {
+                dev_hwnd = reinterpret_cast<const D3DPRESENT_PARAMETERS*>(pp)->hDeviceWindow;
+            }
+            if (dev_hwnd != nullptr) {
+                g_test_game_hwnd = dev_hwnd;
+                ScdaSetGameHwnd(dev_hwnd);
+                wchar_t mi_buf[8]{};
+                const DWORD mi_n = GetEnvironmentVariableW(L"SCCT_ALLOW_MULTI_INSTANCE", mi_buf, _countof(mi_buf));
+                if (((mi_n == 1 && mi_buf[0] == L'1') || g_forced_rect.enabled) && g_orig_game_wndproc == nullptr) {
+                    const LONG_PTR prev = IsWindowUnicode(dev_hwnd)
+                        ? SetWindowLongPtrW(dev_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MultiInstanceWndProc))
+                        : SetWindowLongPtrA(dev_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MultiInstanceWndProc));
+                    g_orig_game_wndproc = reinterpret_cast<WNDPROC>(prev);
+                }
+                ApplyForcedWindowPos(dev_hwnd);
             }
         }
     }
@@ -1525,6 +1856,7 @@ void __cdecl Hook_OnKickReceived(void* kicked_do) {
     if (kicked_do != nullptr && local_do != nullptr && kicked_do == local_do) {
         InterlockedExchange(&g_kicked_from_lan_session, 1);
         InterlockedExchange(&g_kicked_from_online_session, 1);
+        ScdaEmitTestJsonl("kicked", "\"local\":true");
         char heure[40];
         NowText(heure, sizeof(heure));
         Logf("heure=%s pid=%lu dir=etat local=- pair=- len=0 hex= seq=0 tronque=0 note=session_kick_received",
@@ -2590,6 +2922,134 @@ char __fastcall Hook_SessionOptionsInit(uint8_t* page, void*, int a1, int a2, in
     return ok;
 }
 
+void PollShipGateTelemetry() {
+    static int s_tm = -1;
+    if (s_tm < 0) {
+        char buf[8]{};
+        s_tm = (GetEnvironmentVariableA("SCCT_TEST_MODE", buf, sizeof(buf)) == 1 && buf[0] == '1') ? 1 : 0;
+    }
+    if (s_tm != 1) {
+        return;
+    }
+    static uint64_t s_next = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < s_next) {
+        return;
+    }
+    s_next = now + 200;
+    if (!reinterpret_cast<IsInLanSessionFn>(0x1095D1C0)()) {
+        return;
+    }
+    SessionPlayerArray arr{};
+    reinterpret_cast<GetSessionPlayersFn>(0x10963370)(&arr);
+    static int s_synced = 0;
+    static uint8_t s_ready[8]{};
+    static uint8_t s_seen[8]{};
+    if (arr.count < 2) {
+        s_synced = 0;
+    } else if (s_synced == 0) {
+        s_synced = 1;
+        char extra[96]{};
+        std::snprintf(extra, sizeof(extra), "\"count\":%d,\"guest_joining\":false", arr.count);
+        ScdaEmitTestJsonl("lobby_agents_synced", extra);
+    }
+    if (arr.data != nullptr) {
+        const int n = arr.count < 8 ? arr.count : 8;
+        for (int i = n; i < 8; ++i) {
+            s_seen[i] = 0;
+        }
+        for (int i = 0; i < n; ++i) {
+            const uint8_t ready = arr.data[i * 0xB0 + 0x28];
+            if (s_seen[i] && s_ready[i] != ready) {
+                char extra[64]{};
+                std::snprintf(extra, sizeof(extra), "\"index\":%d,\"ready\":%u", i,
+                              static_cast<unsigned>(ready));
+                ScdaEmitTestJsonl("ready_changed", extra);
+            }
+            s_seen[i] = 1;
+            s_ready[i] = ready;
+        }
+        reinterpret_cast<EmptyPlayerArrayFn>(0x10AA8E50)(&arr, 0, arr.count, 0xB0);
+        GMallocObj* gmalloc = *reinterpret_cast<GMallocObj**>(0x111C88A0);
+        if (gmalloc && gmalloc->vtbl && gmalloc->vtbl->Free) {
+            gmalloc->vtbl->Free(gmalloc, arr.data);
+        }
+    }
+}
+
+void PollPawnSpawnedTelemetry() {
+    static int s_tm = -1;
+    static int s_done = 0;
+    static uint64_t s_next = 0;
+    if (s_done) {
+        return;
+    }
+    if (s_tm < 0) {
+        char buf[8]{};
+        s_tm = (GetEnvironmentVariableA("SCCT_TEST_MODE", buf, sizeof(buf)) == 1 && buf[0] == '1') ? 1 : 0;
+    }
+    if (s_tm != 1) {
+        return;
+    }
+    const uint64_t now = GetTickCount64();
+    if (now < s_next) {
+        return;
+    }
+    s_next = now + 250;
+    if (!IsMissionMapLoaded()) {
+        return;
+    }
+    uint8_t* engine = GetGameEnginePtr();
+    if (!RoomPtrOk(engine)) {
+        uint8_t* net_mgr = *reinterpret_cast<uint8_t**>(0x111F5554);
+        if (RoomPtrOk(net_mgr)) {
+            engine = *reinterpret_cast<uint8_t**>(net_mgr + 0x44);
+        }
+    }
+    if (!RoomPtrOk(engine)) {
+        return;
+    }
+    uint8_t* client = *reinterpret_cast<uint8_t**>(engine + 0x44);
+    if (!RoomPtrOk(client)) {
+        return;
+    }
+    const int32_t vp_count = *reinterpret_cast<const int32_t*>(client + 0x30);
+    uint8_t** vps = *reinterpret_cast<uint8_t***>(client + 0x2C);
+    if (vp_count <= 0 || !RoomPtrOk(vps)) {
+        return;
+    }
+    uint8_t* vp0 = vps[0];
+    if (!RoomPtrOk(vp0)) {
+        return;
+    }
+    uint8_t* pawn = nullptr;
+    uint8_t* player_mgr = *reinterpret_cast<uint8_t**>(vp0 + 0x64);
+    if (RoomPtrOk(player_mgr)) {
+        uint8_t* controller = reinterpret_cast<GetLocalControllerFn>(0x10A45AF0)(player_mgr);
+        if (RoomPtrOk(controller)) {
+            uint8_t* cand = *reinterpret_cast<uint8_t**>(controller + 0x2B4);
+            if (RoomPtrOk(cand)) {
+                pawn = cand;
+            }
+        }
+    }
+    if (!RoomPtrOk(pawn)) {
+        void* glevel = *reinterpret_cast<void**>(engine + 0x17C);
+        uint8_t* epc = *reinterpret_cast<uint8_t**>(vp0 + 0x30);
+        if (RoomPtrOk(glevel) && RoomPtrOk(epc) && *reinterpret_cast<void**>(epc + 0x7C) == glevel) {
+            uint8_t* cand = *reinterpret_cast<uint8_t**>(epc + 0x4A0);
+            if (RoomPtrOk(cand)) {
+                pawn = cand;
+            }
+        }
+    }
+    if (!RoomPtrOk(pawn)) {
+        return;
+    }
+    s_done = 1;
+    ScdaEmitTestJsonl("pawns_spawned", "\"ok\":true");
+}
+
 void __fastcall Hook_LobbyLanTick(uint8_t* lobby, void*, float dt) {
     if (RoomPtrOk(lobby) && InterlockedExchange(&g_kicked_from_lan_session, 0) != 0) {
         reinterpret_cast<QuazalLeaveSessionFn>(0x109620C0)();
@@ -2641,6 +3101,7 @@ void __fastcall Hook_LobbyLanTick(uint8_t* lobby, void*, float dt) {
             }
         }
     }
+    PollShipGateTelemetry();
 }
 
 char __fastcall Hook_LobbyLanOnCommand(uint8_t* lobby_plus_58, void*, uint8_t* cmd) {
@@ -2752,11 +3213,9 @@ void __fastcall Hook_VoiceTick(uint8_t* wrapper, void*) {
     if (!RoomPtrOk(controller)) {
         return;
     }
-    const uint32_t threshold = *reinterpret_cast<uint32_t*>(0x11223780);
+    const uint32_t raw_threshold = *reinterpret_cast<uint32_t*>(0x11223780);
+    const uint32_t threshold = (raw_threshold > 0 && raw_threshold < 100000) ? raw_threshold : 100;
     if (level < threshold) {
-        if (now - g_last_voice_emit_ms > 250) {
-            *reinterpret_cast<float*>(controller + 0x440) = 0.0f;
-        }
         return;
     }
     uint8_t* pawn = *reinterpret_cast<uint8_t**>(controller + 0x2B4);
@@ -2771,7 +3230,8 @@ void __fastcall Hook_VoiceTick(uint8_t* wrapper, void*) {
         reinterpret_cast<OnLocalVoiceNoiseFn>(0x10AE7720)(wrapper, level, 0);
     }
 
-    const float coeff = *reinterpret_cast<float*>(0x1122378C);
+    const float raw_coeff = *reinterpret_cast<float*>(0x1122378C);
+    const float coeff = (raw_coeff > 0.001f && raw_coeff < 10.0f) ? raw_coeff : 0.05f;
     const float noise_val = static_cast<float>(level) * coeff;
     *reinterpret_cast<float*>(controller + 0x440) = noise_val;
 
@@ -2813,6 +3273,31 @@ void __fastcall Hook_VoiceTick(uint8_t* wrapper, void*) {
 void ScdaLogSink(const char* msg) {
     Logf("heure=0 pid=%lu dir=etat local=- pair=- len=0 hex= seq=0 tronque=0 note=%s",
          GetCurrentProcessId(), msg ? msg : "");
+    if (msg && msg[0] != '\0') {
+        char note_json[700]{};
+        size_t w = 0;
+        note_json[w++] = '"';
+        note_json[w++] = 'n';
+        note_json[w++] = 'o';
+        note_json[w++] = 't';
+        note_json[w++] = 'e';
+        note_json[w++] = '"';
+        note_json[w++] = ':';
+        note_json[w++] = '"';
+        for (const char* p = msg; *p != '\0' && w + 3 < sizeof(note_json); ++p) {
+            if (*p == '"' || *p == '\\') {
+                note_json[w++] = '\\';
+            }
+            if (*p == '\r' || *p == '\n') {
+                note_json[w++] = ' ';
+            } else {
+                note_json[w++] = *p;
+            }
+        }
+        note_json[w++] = '"';
+        note_json[w] = '\0';
+        ScdaEmitTestJsonl("scda_note", note_json);
+    }
 }
 
 void InstallFeatureHooks() {
@@ -2964,6 +3449,14 @@ void RemoveHooks(void** targets, int count) {
     g_hooks = false;
 }
 
+int __cdecl Hook_UPLAY_Start(uint32_t /*uplay_id*/, uint32_t /*flags*/) {
+    return 0;
+}
+
+int __cdecl Hook_UPLAY_Update() {
+    return 1;
+}
+
 bool InstallHooks() {
     if (MH_Initialize() != MH_OK) {
         Logf("heure=0 pid=%lu dir=etat local=- pair=- len=0 hex= seq=0 tronque=0 note=MinHook init a echoue, hooks non poses",
@@ -2990,7 +3483,7 @@ bool InstallHooks() {
         ws2 = LoadLibraryW(L"ws2_32.dll");
     }
     const auto ws2_base = reinterpret_cast<uintptr_t>(ws2);
-    void* created[9] = {};
+    void* created[16] = {};
     int created_count = 0;
     for (Slot& slot : slots) {
         const auto proc = ws2 ? reinterpret_cast<uint8_t*>(GetProcAddress(ws2, slot.name)) : nullptr;
@@ -3049,6 +3542,57 @@ bool InstallHooks() {
             }
         }
     }
+    // Hook DirectInput8Create to intercept keyboard device for test-mode virtual input.
+    LoadLibraryW(L"dinput8.dll");
+    if (MH_CreateHookApi(L"dinput8.dll", "DirectInput8Create",
+                         reinterpret_cast<void*>(&_DI8CreateHook),
+                         reinterpret_cast<void**>(&g_OrigDirectInput8Create)) == MH_OK) {
+        created[created_count++] = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"dinput8.dll"), "DirectInput8Create"));
+    }
+    char tm_buf[8]{};
+    const bool is_test_mode =
+        (GetEnvironmentVariableA("SCCT_TEST_MODE", tm_buf, sizeof(tm_buf)) == 1 && tm_buf[0] == '1');
+    if (is_test_mode) {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32 != nullptr) {
+            void* proc_focus = reinterpret_cast<void*>(GetProcAddress(u32, "GetFocus"));
+            if (proc_focus &&
+                MH_CreateHookApi(L"user32.dll", "GetFocus",
+                                 reinterpret_cast<void*>(&Hook_GetFocus),
+                                 reinterpret_cast<void**>(&g_orig_get_focus)) == MH_OK) {
+                created[created_count++] = proc_focus;
+            }
+            void* proc_ks = reinterpret_cast<void*>(GetProcAddress(u32, "GetKeyState"));
+            if (proc_ks &&
+                MH_CreateHookApi(L"user32.dll", "GetKeyState",
+                                 reinterpret_cast<void*>(&Hook_GetKeyState),
+                                 reinterpret_cast<void**>(&g_orig_get_key_state)) == MH_OK) {
+                created[created_count++] = proc_ks;
+            }
+            void* proc_aks = reinterpret_cast<void*>(GetProcAddress(u32, "GetAsyncKeyState"));
+            if (proc_aks &&
+                MH_CreateHookApi(L"user32.dll", "GetAsyncKeyState",
+                                 reinterpret_cast<void*>(&Hook_GetAsyncKeyState),
+                                 reinterpret_cast<void**>(&g_orig_get_async_key_state)) == MH_OK) {
+                created[created_count++] = proc_aks;
+            }
+        }
+        HMODULE uplay_loader = GetModuleHandleW(L"uplay_r1_loader.dll");
+        if (uplay_loader != nullptr) {
+            void* proc_start = reinterpret_cast<void*>(GetProcAddress(uplay_loader, "UPLAY_Start"));
+            if (proc_start &&
+                MH_CreateHookApi(L"uplay_r1_loader.dll", "UPLAY_Start",
+                                 reinterpret_cast<void*>(&Hook_UPLAY_Start), nullptr) == MH_OK) {
+                created[created_count++] = proc_start;
+            }
+            void* proc_update = reinterpret_cast<void*>(GetProcAddress(uplay_loader, "UPLAY_Update"));
+            if (proc_update &&
+                MH_CreateHookApi(L"uplay_r1_loader.dll", "UPLAY_Update",
+                                 reinterpret_cast<void*>(&Hook_UPLAY_Update), nullptr) == MH_OK) {
+                created[created_count++] = proc_update;
+            }
+        }
+    }
     const MH_STATUS enabled = MH_EnableHook(MH_ALL_HOOKS);
     if (enabled != MH_OK) {
         Logf("heure=0 pid=%lu dir=etat local=- pair=- len=0 hex= seq=0 tronque=0 note=activation refusee (%s), hooks retires",
@@ -3057,6 +3601,10 @@ bool InstallHooks() {
         return false;
     }
     g_hooks = true;
+    if (is_test_mode) {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+    }
     return true;
 }
 
@@ -3137,13 +3685,7 @@ void LoadLaunchSessionIfNeeded() {
     }
 }
 
-}  // namespace
-
-extern "C" __declspec(dllexport) int ScctCoopNet_Install() {
-    static LONG once = 0;
-    if (InterlockedCompareExchange(&once, 1, 0) != 0) {
-        return 5;
-    }
+int ScctCoopNet_InstallImpl() {
 
     LoadLaunchSessionIfNeeded();
 
@@ -3310,6 +3852,7 @@ extern "C" __declspec(dllexport) int ScctCoopNet_Install() {
          heure, GetCurrentProcessId());
     if (g_signature_ok) {
         InstallFeatureHooks();
+        VoiceAudioStartTestTransport();
     }
     if (want_transport &&
         !TransportStart(relay_host, relay_port, g_sendto, g_recvfrom, &TransportSink, g_local_ip_be)) {
@@ -3349,6 +3892,21 @@ extern "C" __declspec(dllexport) int ScctCoopNet_Install() {
              heure, GetCurrentProcessId(), relay_host, relay_port);
     }
     return 0;
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) int ScctCoopNet_Install() {
+    static volatile LONG s_install_state = 0;  // 0=idle, 1=running, 2=done
+    if (InterlockedCompareExchange(&s_install_state, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&s_install_state, 0, 0) == 1) {
+            Sleep(1);
+        }
+        return 5;
+    }
+    const int rc = ScctCoopNet_InstallImpl();
+    InterlockedExchange(&s_install_state, 2);
+    return rc;
 }
 
 extern "C" __declspec(dllexport) int ScctCoopNet_AttachRelay(const char* host, unsigned short port) {

@@ -33,6 +33,7 @@ if LAUNCHER_DIR not in sys.path:
 import ws_bridge  # noqa: E402
 
 COOP_NET_DIR = os.path.dirname(APP_DIR)
+REPO_ROOT_DIR = os.path.abspath(os.path.join(APP_DIR, "..", "..", "..", "..")) if FROZEN else os.path.dirname(COOP_NET_DIR)
 
 
 def _first_existing_dir(*cands):
@@ -80,7 +81,7 @@ COMMON_EXE_CANDIDATES = [
 ROOM_CODE_RE = re.compile(r"^SCCT-[A-Z0-9]{6}$")
 SESSION_TTL_DAYS = 7
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 UPDATE_FEED_URL = os.environ.get(
     "SCCT_UPDATE_URL",
     "https://github.com/biyoudah/EchelonRe-SCCT-Coop/releases/latest/download",
@@ -124,12 +125,13 @@ DEFAULT_CONTENT_CATALOG = [
         "version": "1.0.0",
         "description": "All 14 ported Splinter Cell: Double Agent Xbox co-op missions (Iceland, Prison, Kinshasa) with DareAudio SFX/dialogue banks, loading screens, and localization.",
         "credits": "SCDA assets ported using SCDA-XBERecomp by TGP482 (https://github.com/TGP482/SCDA-XBERecomp)",
-        "size_mb": 697,
+        "size_mb": 740,
         "download_url": "https://scct-revival-directory.echelonre.workers.dev/v2/content/scda-coop-maps",
-        "sha256": "b9b25d3eec09ccfa3a4d3b521a705ebe2dccb14850ea559f1c2c7531fa8b6ea7",
+        "sha256": "bde212fbe3fa8e8ec63eeafc92c1b15c04d871544e41daa0197228ff587e4dcd",
         "check_files": [f"Data/Maps/{m}.scl" for m in SCDA_ORDERED_MAPS] + [
             "Data/Sounds/SCDA_MAPS.SM0",
             "System/Localization/scda_override.int",
+            "System/SCDA_Classes.u",
         ],
     },
     {
@@ -1453,6 +1455,31 @@ def ingame_mic_set():
     return jsonify({"ok": True, "mic_device": mic_id})
 
 
+def _repo_content_manifest_path():
+    cands = [
+        os.path.join(os.path.dirname(COOP_NET_DIR), "content-manifest.json"),
+        os.path.join(REPO_ROOT_DIR, "content-manifest.json"),
+    ]
+    for cand in cands:
+        if os.path.isfile(cand):
+            return cand
+    return cands[-1]
+
+
+def _read_manifest_packs(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        packs = parsed.get("packs") if isinstance(parsed, dict) else None
+        if isinstance(packs, list):
+            return packs
+    except Exception:
+        return None
+    return None
+
+
 def _load_content_catalog():
     packs = None
     if CONTENT_MANIFEST_URL:
@@ -1466,6 +1493,8 @@ def _load_content_catalog():
                         packs = parsed["packs"]
         except Exception:
             pass
+    if packs is None:
+        packs = _read_manifest_packs(_repo_content_manifest_path())
     if packs is None:
         packs = [dict(p) for p in DEFAULT_CONTENT_CATALOG]
     else:
@@ -1566,6 +1595,55 @@ def _relocate_bank_blob(blob, stream_base):
     return bytes(out)
 
 
+def _write_scda_only_banks(retail_sample, dst_path, bank_entries):
+    """Write a Dare directory that contains the retail 'Fix' bank + the 14 SCDA map banks.
+
+    Stock MAPS.SM0 / MAPS.LM0 are read for the version words and 'Fix' global bank, never written.
+    Each SCDA blob's wave offsets are already relocated onto SCDA_STREAM, which is
+    the retail stream plus the appended PCM.
+    """
+    if os.path.abspath(retail_sample) == os.path.abspath(dst_path):
+        raise ValueError("Refusing to overwrite a retail Dare bank.")
+    with open(retail_sample, "rb") as f:
+        prefix = f.read(0x0C)
+        ver_a, ver_b, dir_off, count = struct.unpack_from("<HHII", prefix, 0)
+        if dir_off != 0x0C:
+            raise ValueError(f"{retail_sample} directory offset {dir_off:#x}, expected 0x0c")
+        dir_bytes = f.read(count * 0x34)
+        ents = _parse_dare_dir(prefix + dir_bytes, dir_off, count)
+        entries = []
+        for idx, ent in enumerate(ents):
+            if ent["name"].lower() in ("fix", "menu") and ent["size"] > 0:
+                next_off = ents[idx + 1]["off"] if idx + 1 < len(ents) else os.path.getsize(retail_sample)
+                span_len = max(ent["size"], next_off - ent["off"])
+                f.seek(ent["off"])
+                blob = f.read(span_len)
+                entries.append((
+                    ent["name"],
+                    ent["flag"],
+                    ent["zero"],
+                    ent["size"],
+                    ent["tail"],
+                    blob,
+                ))
+    entries.extend((nm, 0, 0, len(bl), 0x04D71B00, bl) for nm, bl in bank_entries if bl)
+    header = struct.pack("<HHII", ver_a, ver_b, 0x0C, len(entries))
+    cursor = 0x0C + len(entries) * 0x34
+    directory = bytearray()
+    blobs = bytearray()
+    for nm, flag, zero, hdr_size, tail, bl in entries:
+        directory += struct.pack("<IIII", flag, zero, cursor, hdr_size)
+        directory += nm.encode("latin1")[:32].ljust(32, b"\x00")
+        directory += struct.pack("<I", tail)
+        blobs += bl
+        cursor += len(bl)
+    os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
+    with open(dst_path, "wb") as out:
+        out.write(header)
+        out.write(directory)
+        out.write(blobs)
+
+
 def _append_banks_batch(src_path, dst_path, bank_entries):
     src_size = os.path.getsize(src_path)
     with open(src_path, "rb") as f:
@@ -1637,18 +1715,22 @@ def _apply_scda_audio_pack(game_real, installed_files, set_job):
             if os.path.isfile(bp):
                 with open(bp, "rb") as bf:
                     sfx_entries.append((m["out_name"], _relocate_bank_blob(bf.read(), sfx_base)))
-        _append_banks_batch(sm0, out_sm, sfx_entries)
+        _write_scda_only_banks(sm0, out_sm, sfx_entries)
         installed_files.extend([os.path.relpath(out_ss, game_real), os.path.relpath(out_sm, game_real)])
 
     set_job("patching", 94, "Patching DareAudio dialogue banks...")
     dlg_pcm = os.path.join(pack_dir, manifest.get("dlg_pcm", "dlg.pcm"))
     if os.path.isfile(dlg_pcm):
-        for lang in ("int", "org", "fra", "deu", "esp", "ita"):
+        lang_dirs = sorted(
+            d for d in os.listdir(sounds_dir)
+            if os.path.isdir(os.path.join(sounds_dir, d))
+            and os.path.isfile(os.path.join(sounds_dir, d, "MAPS.LM0"))
+            and os.path.isfile(os.path.join(sounds_dir, d, "STREAM.LS0"))
+        )
+        for lang in lang_dirs:
             ldir = os.path.join(sounds_dir, lang)
             lm0 = os.path.join(ldir, "MAPS.LM0")
             ls0 = os.path.join(ldir, "STREAM.LS0")
-            if not (os.path.isfile(lm0) and os.path.isfile(ls0)):
-                continue
             out_ls = os.path.join(ldir, "SCDA_STREAM.LS0")
             out_lm = os.path.join(ldir, "SCDA_MAPS.LM0")
             dlg_base = _append_stream_file(ls0, out_ls, dlg_pcm)
@@ -1658,7 +1740,7 @@ def _apply_scda_audio_pack(game_real, installed_files, set_job):
                 if os.path.isfile(bp):
                     with open(bp, "rb") as bf:
                         dlg_entries.append((m["out_name"], _relocate_bank_blob(bf.read(), dlg_base)))
-            _append_banks_batch(lm0, out_lm, dlg_entries)
+            _write_scda_only_banks(lm0, out_lm, dlg_entries)
             installed_files.extend([os.path.relpath(out_ls, game_real), os.path.relpath(out_lm, game_real)])
 
     shutil.rmtree(pack_dir, ignore_errors=True)
@@ -1746,6 +1828,26 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def _accepted_pack_shas(pack):
+    """Catalog hash plus the repo content-manifest hash for this pack.
+
+    A rebuilt local zip matches content-manifest.json. The GitHub catalog and
+    the hardcoded fallback can lag that file; either hash is enough to install
+    the zip that is already on disk.
+    """
+    shas = set()
+    cat = str((pack or {}).get("sha256") or "").strip().lower()
+    if cat:
+        shas.add(cat)
+    for entry in _read_manifest_packs(_repo_content_manifest_path()) or []:
+        if entry.get("id") == (pack or {}).get("id"):
+            local = str(entry.get("sha256") or "").strip().lower()
+            if local:
+                shas.add(local)
+            break
+    return shas
+
+
 def _find_local_pack_archive(pack_id, expected_sha):
     """Look for an existing local archive file matching the expected sha256 to avoid redundant downloads."""
     cands = [
@@ -1756,6 +1858,7 @@ def _find_local_pack_archive(pack_id, expected_sha):
     ]
     if pack_id == "scda-coop-maps":
         cands.extend([
+            os.path.join(REPO_ROOT_DIR, "SCDA_Coop_Maps", "SCDA-Coop-Maps-Pack.zip"),
             os.path.join(COOP_NET_DIR, "..", "SCDA_Coop_Maps", "SCDA-Coop-Maps-Pack.zip"),
             os.path.join(APP_DIR, "..", "SCDA_Coop_Maps", "SCDA-Coop-Maps-Pack.zip"),
             os.path.join(LAUNCHER_DIR, "..", "SCDA_Coop_Maps", "SCDA-Coop-Maps-Pack.zip"),
@@ -1764,7 +1867,11 @@ def _find_local_pack_archive(pack_id, expected_sha):
         cand_real = os.path.realpath(cand)
         if os.path.isfile(cand_real):
             try:
-                if not expected_sha or file_sha256(cand_real).lower() == expected_sha:
+                if isinstance(expected_sha, (set, list, tuple)):
+                    allowed = {str(s).strip().lower() for s in expected_sha if s}
+                else:
+                    allowed = {str(expected_sha).strip().lower()} if expected_sha else set()
+                if not allowed or file_sha256(cand_real).lower() in allowed:
                     return cand_real
             except Exception:
                 pass
@@ -1785,7 +1892,7 @@ def _install_pack_worker(pack, game_root, cloud_token=None):
 
     archive_to_extract = None
     try:
-        local_archive = _find_local_pack_archive(pack_id, expected_sha)
+        local_archive = _find_local_pack_archive(pack_id, _accepted_pack_shas(pack) or expected_sha)
         if local_archive:
             set_job("extracting", 85, f"Using local {os.path.basename(local_archive)}...")
             archive_to_extract = local_archive

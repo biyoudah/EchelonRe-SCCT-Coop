@@ -92,6 +92,11 @@ def get_ct_classes():
 
 def get_ct_umd_packages():
     umd_path = os.path.join(REPO_ROOT, "System", "dynamic-pc.umd")
+    if not os.path.isfile(umd_path):
+        for cand in (r"D:\Jeux\Tom Clancys Splinter Cell Chaos Theory\System\dynamic-pc.umd", r"D:\Games\Splinter Cell Chaos Theory\System\dynamic-pc.umd"):
+            if os.path.isfile(cand):
+                umd_path = cand
+                break
     pkgs = set()
     with open(umd_path, "rb") as f:
         f.seek(-20, 2)
