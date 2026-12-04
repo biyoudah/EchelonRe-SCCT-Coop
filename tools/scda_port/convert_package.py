@@ -23,11 +23,11 @@ except ImportError:
 SCDA_CLASS_MAP = {
     ("echelongameobject", "esnowball"): ("scda_classes", "ESnowBall"),
     ("echelongameobject", "eicechunk"): ("scda_classes", "EIceChunk"),
-    ("echeloningredient", "ecardreader"): ("scda_classes", "ECardReader"),
-    ("echeloningredient", "ecardreaderinteraction"): ("scda_classes", "ECardReaderInteraction"),
-    ("echeloningredient", "ekeycard"): ("scda_classes", "EKeyCard"),
-    ("echelon", "esavecheckpointvolume"): ("scda_classes", "ESaveCheckPointVolume"),
-    ("echelon", "esavecheckpointinteraction"): ("scda_classes", "ESaveCheckPointInteraction"),
+    ("echeloningredient", "ecardreader"): ("echeloningredient", "eretinalscanner"),
+    ("echeloningredient", "ecardreaderinteraction"): ("echeloningredient", "etriggerinteraction"),
+    ("echeloningredient", "ekeycard"): ("echeloningredient", "egameplayobjectpickup"),
+    ("echelon", "esavecheckpointvolume"): ("echelon", "evolume"),
+    ("echelon", "esavecheckpointinteraction"): ("echeloningredient", "etriggerinteraction"),
     ("engine", "emitterinstancer"): ("scda_classes", "EmitterInstancer"),
     ("engine", "scx_fingerprint_material"): ("engine", "scx_basic_material"),
     ("engine", "scx_heatdistortion_material"): ("engine", "scx_eev_material"),
@@ -36,9 +36,9 @@ SCDA_CLASS_MAP = {
     ("echelon", "eloopmover"): ("scda_classes", "ELoopMover"),
     ("echelonai", "soldierfriendly"): ("echelonai", "basesoldier"),
     ("echeloningredient", "eberetta92fsw"): ("scda_classes", "EBeretta92FSW"),
-    ("echeloningredient", "ecutwireinteraction"): ("scda_classes", "ECutWireInteraction"),
-    ("echeloningredient", "eradio"): ("scda_classes", "ERadio"),
-    ("echeloningredient", "esoundinteraction"): ("scda_classes", "ESoundInteraction"),
+    ("echeloningredient", "ecutwireinteraction"): ("echeloningredient", "ewirehackinteraction"),
+    ("echeloningredient", "eradio"): ("echeloningredient", "eswitchobject"),
+    ("echeloningredient", "esoundinteraction"): ("echeloningredient", "etriggerinteraction"),
     ("echeloningredient", "esearchlight"): ("scda_classes", "ESearchLight"),
     ("echeloningredient", "euavhelico"): ("scda_classes", "EUAVHelico"),
     ("engine", "ellipsoidactor"): ("engine", "note"),
@@ -1690,6 +1690,11 @@ def patch_scda_level_actors(pk, parsed_pkgs):
         "esearchlight",
         "computeremail",
         "eswingingdoor",
+        "ekeycard",
+        "ecardreader",
+        "esavecheckpointvolume",
+        "ecoopblockingvolume",
+        "eradio",
     )
 
     # Pre-pass: extract EAIZone.Behaviors[i] -> guard_behavior_props[member_exp_idx]
@@ -1844,7 +1849,23 @@ def patch_scda_level_actors(pk, parsed_pkgs):
                         except Exception:
                             pass
 
-        if cls_low == "ecoopinteractvolume":
+        if cls_low == "ekeycard":
+            for col_nm in ("ColFlagPlayer", "ColFlagHavok", "ColFlagCamera"):
+                if col_nm.lower() not in existing:
+                    prefix += rp.write_ci(pk.ensure_name(col_nm, 0x00070010)) + b"\x01\x03"
+            if "objectname" not in existing:
+                prefix += rp.write_ci(pk.ensure_name("ObjectName", 0x00070010)) + b"\x5d\x09\x08KeyCard\x00"
+            if prefix:
+                keycard_fixed += 1
+        elif cls_low == "ecardreader":
+            for col_nm in ("ColFlagPlayer", "ColFlagHavok", "ColFlagCamera"):
+                if col_nm.lower() not in existing:
+                    prefix += rp.write_ci(pk.ensure_name(col_nm, 0x00070010)) + b"\x01\x03"
+            if "objectname" not in existing:
+                prefix += rp.write_ci(pk.ensure_name("ObjectName", 0x00070010)) + b"\x5d\x0c\x0bCardReader\x00"
+            if prefix:
+                cardreader_fixed += 1
+        elif cls_low == "ecoopinteractvolume":
             # Classify SCDA CoopInteraction (omitted = 0 DualRappellingUpStart):
             # - 4: Back-to-Back Climb -> remap to 0, Limit=404.25 sentinel, Tag=SCDA_B2B_Climb
             # - 0: Real Dual Rappelling -> ensure Limit >= 350.0, drop bAlignAtCenter
@@ -2174,7 +2195,8 @@ def patch_scda_level_actors(pk, parsed_pkgs):
             "enorthkoreansoldier",
         )
         zero_rot_classes = npc_col_classes + ("navmeshactor",)
-        if cls_low in ("ekeycard", "ecardreader", "ecoopsuccessvolume", "evolume",
+        if cls_low in ("ekeycard", "ecardreader", "esavecheckpointvolume", "ecoopblockingvolume", "eradio",
+                       "ecoopsuccessvolume", "evolume",
                        "ecoopinteractvolume", "navmeshactor", "eaivolume",
                        "egameplayobjectpickup", "ecustomobjectiveinteraction") or cls_low in npc_col_classes:
             saw_rotation = False

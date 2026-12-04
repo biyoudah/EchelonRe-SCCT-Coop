@@ -58,6 +58,7 @@ using BarkFArrayCopyFn = void*(__fastcall*)(void* self, void* edx, const void* s
 using BarkFillSoundsFn = void(__fastcall*)(void* self, void* edx, void* bark_req, void* bark_event);
 using DareLogErrorFn = void(__stdcall*)(int code, const char* msg);
 using ZoneGetAmbientNoiseFn = float(__fastcall*)(void* zone, void* edx);
+using InteractGetDescFn = void*(__fastcall*)(void* self, void* edx, void* out_fstr);
 
 constexpr uintptr_t kRvaFStrAssign = 0x7A00u;
 constexpr uintptr_t kRvaNullHashNode = 0x82C0u;
@@ -101,6 +102,7 @@ constexpr uintptr_t kRvaGErrorHist = 0x9D5158u;
 constexpr uintptr_t kRvaDareLogError = 0x73C7D0u;
 constexpr uintptr_t kRvaDarePlayResource = 0x7499F0u;
 constexpr uintptr_t kRvaZoneGetAmbientNoise = 0x8FC90u;
+constexpr uintptr_t kRvaInteractGetDesc = 0x9E610u;
 constexpr uintptr_t kRvaFNameNames = 0xA0DFC0u;
 
 uintptr_t g_exe_base = 0;
@@ -244,6 +246,7 @@ void* g_orig_safe_load_error = nullptr;
 DareLogErrorFn g_orig_dare_log_error = nullptr;
 void* g_orig_dare_play_resource = nullptr;
 ZoneGetAmbientNoiseFn g_orig_zone_get_ambient_noise = nullptr;
+InteractGetDescFn g_orig_interact_get_desc = nullptr;
 
 void* g_orig_anim_lookup = nullptr;
 void* g_orig_play_anim = nullptr;
@@ -1576,6 +1579,45 @@ bool SafeReadUObjNameA(void* obj, char* out, size_t cap) {
     }
 }
 
+void* __fastcall Hook_InteractGetDescription(void* self, void* edx, void* out_fstr) {
+    void* ret = g_orig_interact_get_desc(self, edx, out_fstr);
+    if (g_active_scda_map[0] == L'\0' || !out_fstr || g_exe_base == 0) {
+        return ret;
+    }
+    const auto* fs = reinterpret_cast<const UeFStringLite*>(out_fstr);
+    if (fs->data && fs->count > 1 && !LocTextUnusable(fs->data)) {
+        return ret;
+    }
+    const wchar_t* label = L"Interact";
+    if (reinterpret_cast<uintptr_t>(self) >= 0x10000u && reinterpret_cast<uintptr_t>(self) < 0x7FFF0000u) {
+        char cls_u8[96]{};
+        void* cls = nullptr;
+        __try {
+            cls = *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + 0x24u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            cls = nullptr;
+        }
+        if (SafeReadUObjNameA(cls, cls_u8, sizeof(cls_u8))) {
+            if (std::strstr(cls_u8, "CardReader") != nullptr) {
+                label = L"Use Card Reader";
+            } else if (std::strstr(cls_u8, "KeyCard") != nullptr) {
+                label = L"Take Keycard";
+            } else if (std::strstr(cls_u8, "CutWire") != nullptr) {
+                label = L"Cut Wire";
+            } else if (std::strstr(cls_u8, "SaveCheckPoint") != nullptr) {
+                label = L"Save Checkpoint";
+            } else if (std::strstr(cls_u8, "Radio") != nullptr) {
+                label = L"Use Radio";
+            } else if (std::strstr(cls_u8, "LegGrab") != nullptr) {
+                label = L"Grab Ledge";
+            }
+        }
+    }
+    auto assign_fstr = reinterpret_cast<FStrAssignFn>(g_exe_base + kRvaFStrAssign);
+    assign_fstr(out_fstr, nullptr, label);
+    return ret;
+}
+
 bool ShouldDumpActorClass(const char* cls_u8) {
     if (!cls_u8 || cls_u8[0] == '\0') {
         return false;
@@ -1970,10 +2012,16 @@ void InstallScdaHooks(uintptr_t exe_base, ScdaLogFn log_fn) {
                               reinterpret_cast<void**>(&g_orig_zone_get_ambient_noise))) {
         ++ok_count;
     }
+    static const uint8_t exp_interact_desc[12] = {0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0x33, 0xFF, 0x57, 0x8D, 0x44, 0x24};
+    if (InstallCheckedRvaHook("InteractGetDesc", kRvaInteractGetDesc, exp_interact_desc, sizeof(exp_interact_desc),
+                              reinterpret_cast<void*>(&Hook_InteractGetDescription),
+                              reinterpret_cast<void**>(&g_orig_interact_get_desc))) {
+        ++ok_count;
+    }
 
     const int gp_ok = InstallScdaGameplayHooks(exe_base);
     AddVectoredExceptionHandler(1, &ScdaVehHealPatternTable);
-    ScdaLog("scda_hooks_ready count=%d/26 gameplay=%d", ok_count, gp_ok);
+    ScdaLog("scda_hooks_ready count=%d/27 gameplay=%d", ok_count, gp_ok);
     if (IsTestMode()) {
         static LONG s_test_init = 0;
         if (InterlockedCompareExchange(&s_test_init, 1, 0) == 0) {

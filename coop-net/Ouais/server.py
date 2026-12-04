@@ -81,7 +81,7 @@ COMMON_EXE_CANDIDATES = [
 ROOM_CODE_RE = re.compile(r"^SCCT-[A-Z0-9]{6}$")
 SESSION_TTL_DAYS = 7
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-APP_VERSION = "2.2.5"
+APP_VERSION = "2.2.6"
 UPDATE_FEED_URL = os.environ.get(
     "SCCT_UPDATE_URL",
     "https://github.com/biyoudah/EchelonRe-SCCT-Coop/releases/latest/download",
@@ -127,7 +127,7 @@ DEFAULT_CONTENT_CATALOG = [
         "credits": "SCDA assets ported using SCDA-XBERecomp by TGP482 (https://github.com/TGP482/SCDA-XBERecomp)",
         "size_mb": 768,
         "download_url": "https://scct-revival-directory.echelonre.workers.dev/v2/content/scda-coop-maps",
-        "sha256": "8b31d877015069e751c87db5bd0e06217a1625bce33e8b5f77e8ded1f42dab57",
+        "sha256": "3c025bad6462223f94212ef4cafb646272e164659b44c1f85273c4c499223bd8",
         "check_files": [f"Data/Maps/{m}.scl" for m in SCDA_ORDERED_MAPS] + [
             "Data/Sounds/SCDA_MAPS.SM0",
             "System/Localization/scda_override.int",
