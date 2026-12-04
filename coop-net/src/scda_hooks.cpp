@@ -145,10 +145,73 @@ LONG __stdcall ScdaVehHealPatternTable(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const uintptr_t eip = ep->ContextRecord->Eip;
-    if (eip < g_exe_base) {
+    const uintptr_t esp = ep->ContextRecord->Esp;
+    if (eip < g_exe_base || eip >= g_exe_base + 0x02000000u) {
+        if (esp >= 0x10000u && esp < 0x7FFF0000u && !IsBadReadPtr(reinterpret_cast<const void*>(esp), 4)) {
+            const uintptr_t ret_addr = *reinterpret_cast<const uintptr_t*>(esp);
+            if (ret_addr == g_exe_base + 0x417FA2u) {
+                ep->ContextRecord->Esp = esp + 0x20u;
+                ep->ContextRecord->Eip = ret_addr;
+                const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+                if (n <= 10) {
+                    ScdaLog("scda_veheal audio_notify_call eip=0x%08lX healed=%ld",
+                            static_cast<unsigned long>(eip), static_cast<long>(n));
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (ret_addr == g_exe_base + 0x1A3F22u) {
+                ep->ContextRecord->Esp = esp + 0x08u;
+                ep->ContextRecord->Eip = ret_addr;
+                const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+                if (n <= 10) {
+                    ScdaLog("scda_veheal teardown_call eip=0x%08lX healed=%ld",
+                            static_cast<unsigned long>(eip), static_cast<long>(n));
+                }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const uintptr_t rva = eip - g_exe_base;
+    if (rva == 0x417F80u) {
+        ep->ContextRecord->Esp = esp + 0x04u;
+        ep->ContextRecord->Eip = g_exe_base + 0x417FA2u;
+        const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+        if (n <= 10) {
+            ScdaLog("scda_veheal audio_notify rva=0x%08lX healed=%ld",
+                    static_cast<unsigned long>(rva), static_cast<long>(n));
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rva == 0x417F9Cu) {
+        ep->ContextRecord->Esp = esp + 0x1Cu;
+        ep->ContextRecord->Eip = g_exe_base + 0x417FA2u;
+        const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+        if (n <= 10) {
+            ScdaLog("scda_veheal audio_notify rva=0x%08lX healed=%ld",
+                    static_cast<unsigned long>(rva), static_cast<long>(n));
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rva == 0x1A3F0Eu || rva == 0x1A3F1Bu) {
+        ep->ContextRecord->Eip = g_exe_base + 0x1A3F22u;
+        const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+        if (n <= 10) {
+            ScdaLog("scda_veheal teardown rva=0x%08lX healed=%ld",
+                    static_cast<unsigned long>(rva), static_cast<long>(n));
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (rva == 0x1A3F1Fu) {
+        ep->ContextRecord->Esp = esp + 0x04u;
+        ep->ContextRecord->Eip = g_exe_base + 0x1A3F22u;
+        const LONG n = InterlockedIncrement(&g_pattern_heal_count);
+        if (n <= 10) {
+            ScdaLog("scda_veheal teardown rva=0x%08lX healed=%ld",
+                    static_cast<unsigned long>(rva), static_cast<long>(n));
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     for (const PatternHealSite& site : kPatternHealSites) {
         if (rva < site.func_start || rva >= site.func_end) {
             continue;
@@ -326,7 +389,6 @@ void TrackActiveScdaMapFromWide(const wchar_t* path) {
         }
         if (g_active_scda_map[0] != L'\0' &&
             _wcsicmp(base, L"Entry.scl") != 0 &&
-            _wcsnicmp(base, L"Menu", 4) != 0 &&
             GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
             g_active_scda_map[0] = L'\0';
             g_snd_reported_map[0] = L'\0';
@@ -460,14 +522,52 @@ bool LocTextUnusable(const wchar_t* s) {
     }
     bool marks = false;
     for (const wchar_t* p = s; *p; ++p) {
-        if (*p != L'.' && *p != L'…' && *p != L' ') {
+        if (*p != L'.' && *p != L'…' && *p != L'-' && *p != L'_' && *p != L' ') {
             return false;
         }
-        if (*p == L'.' || *p == L'…') {
+        if (*p == L'.' || *p == L'…' || *p == L'-' || *p == L'_') {
             marks = true;
         }
     }
     return marks;
+}
+
+bool FormatFallbackInteractionLabel(const wchar_t* key, wchar_t* out, size_t cap) {
+    if (!key || !out || cap == 0) {
+        return false;
+    }
+    const wchar_t* p = key;
+    if (_wcsnicmp(p, L"CIO_", 4) == 0 || _wcsnicmp(p, L"ECO_", 4) == 0) {
+        p += 4;
+    } else if (_wcsnicmp(p, L"Int", 3) == 0 && p[3] >= L'A' && p[3] <= L'Z') {
+        p += 3;
+    }
+    size_t n = 0;
+    bool prev_space = true;
+    for (; *p && n + 2 < cap; ++p) {
+        wchar_t ch = *p;
+        if (ch == L'_' || ch == L'-' || ch == L'.') {
+            if (!prev_space && n > 0) {
+                out[n++] = L' ';
+                prev_space = true;
+            }
+            continue;
+        }
+        if (ch >= L'A' && ch <= L'Z' && !prev_space && n > 0 && out[n - 1] >= L'a' && out[n - 1] <= L'z') {
+            out[n++] = L' ';
+        }
+        out[n++] = ch;
+        prev_space = (ch == L' ');
+    }
+    while (n > 0 && out[n - 1] == L' ') {
+        --n;
+    }
+    if (n == 0) {
+        wcsncpy_s(out, cap, L"Interact", _TRUNCATE);
+    } else {
+        out[n] = L'\0';
+    }
+    return true;
 }
 
 bool CompanionIntBase(const wchar_t* map, wchar_t* out, size_t cap) {
@@ -597,6 +697,11 @@ int __fastcall Hook_ConfigGetString(void* self, void* edx, const wchar_t* sectio
         assign_fstr(outFStr, nullptr, wbuf);
         return 1;
     }
+    if (g_active_scda_map[0] != L'\0' && _wcsicmp(section, L"Interaction") == 0 &&
+        FormatFallbackInteractionLabel(key, wbuf, _countof(wbuf))) {
+        assign_fstr(outFStr, nullptr, wbuf);
+        return 1;
+    }
     return res;
 }
 
@@ -622,6 +727,10 @@ int __fastcall Hook_ConfigGetStringBuf(void* self, void* edx, const wchar_t* sec
     }
 
     if (LookupLooseLocalization(section, key, filename, value, static_cast<size_t>(size))) {
+        return 1;
+    }
+    if (g_active_scda_map[0] != L'\0' && _wcsicmp(section, L"Interaction") == 0 &&
+        FormatFallbackInteractionLabel(key, value, static_cast<size_t>(size))) {
         return 1;
     }
     return res;
@@ -682,6 +791,11 @@ const wchar_t* __cdecl Hook_AppLocalize(const wchar_t* section, const wchar_t* k
         found = LookupLooseLocalization(section, key, g_active_scda_map, resolved, _countof(resolved));
     }
     if (found) {
+        if (const wchar_t* cached = CacheResolvedLoc(section, key, package, resolved)) {
+            return cached;
+        }
+    }
+    if (_wcsicmp(section, L"Interaction") == 0 && FormatFallbackInteractionLabel(key, resolved, _countof(resolved))) {
         if (const wchar_t* cached = CacheResolvedLoc(section, key, package, resolved)) {
             return cached;
         }
@@ -1401,13 +1515,24 @@ void __stdcall Hook_DareLogError(int code, const char* msg) {
     }
 }
 
+static int __stdcall IsValidDareResourcePtr(const void* p) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    if (addr < 0x10000u || addr >= 0x7FFF0000u) {
+        return 0;
+    }
+    return IsBadReadPtr(p, 16) ? 0 : 1;
+}
+
 void __declspec(naked) Hook_DarePlayResource() {
     __asm {
-        mov eax, dword ptr [esp+4]
-        cmp eax, 10000h
-        jb bad_res
-        cmp eax, 7FFF0000h
-        jae bad_res
+        push ecx
+        push edx
+        push dword ptr [esp+12]
+        call IsValidDareResourcePtr
+        pop edx
+        pop ecx
+        test eax, eax
+        jz bad_res
         jmp dword ptr [g_orig_dare_play_resource]
     bad_res:
         or eax, 0FFFFFFFFh
