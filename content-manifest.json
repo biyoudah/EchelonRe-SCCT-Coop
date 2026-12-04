@@ -8,7 +8,7 @@
       "credits": "SCDA assets ported using SCDA-XBERecomp by TGP482 (https://github.com/TGP482/SCDA-XBERecomp)",
       "size_mb": 768,
       "download_url": "https://scct-revival-directory.echelonre.workers.dev/v2/content/scda-coop-maps",
-      "sha256": "3c025bad6462223f94212ef4cafb646272e164659b44c1f85273c4c499223bd8",
+      "sha256": "643a540f42be885d4ca10570a3c2d64a716a911f734051d6268b7334ae95835d",
       "check_files": [
         "Data/Maps/scda_ice_a.scl",
         "Data/Maps/scda_ice_b.scl",

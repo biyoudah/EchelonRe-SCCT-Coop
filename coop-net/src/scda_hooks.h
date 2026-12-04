@@ -28,6 +28,7 @@ void ScdaNotifyDareBanksIfReady();
 void ScdaLogMsg(const char* fmt, ...);
 void* ScdaStaticLoadObject(void* cls, void* outer, const wchar_t* name, const wchar_t* filename, uint32_t flags,
                            void* sandbox);
+bool ScdaReadUObjNameA(const void* obj, char* out, size_t cap);
 
 // Test-mode helpers (no-op unless SCCT_TEST_MODE=1)
 bool IsMissionMapLoaded();

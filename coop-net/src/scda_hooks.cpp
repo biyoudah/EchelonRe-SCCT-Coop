@@ -1606,7 +1606,7 @@ void* __fastcall Hook_InteractGetDescription(void* self, void* edx, void* out_fs
                 label = L"Cut Wire";
             } else if (std::strstr(cls_u8, "SaveCheckPoint") != nullptr) {
                 label = L"Save Checkpoint";
-            } else if (std::strstr(cls_u8, "Radio") != nullptr) {
+            } else if (std::strstr(cls_u8, "Radio") != nullptr || std::strstr(cls_u8, "SoundInteraction") != nullptr) {
                 label = L"Use Radio";
             } else if (std::strstr(cls_u8, "LegGrab") != nullptr) {
                 label = L"Grab Ledge";
@@ -1630,6 +1630,13 @@ bool ShouldDumpActorClass(const char* cls_u8) {
            std::strcmp(cls_u8, "EPawn") == 0 ||
            std::strcmp(cls_u8, "ESwingingDoor") == 0 ||
            std::strcmp(cls_u8, "EKeyPad") == 0 ||
+           std::strcmp(cls_u8, "ECardReader") == 0 ||
+           std::strcmp(cls_u8, "ECardReaderInteraction") == 0 ||
+           std::strcmp(cls_u8, "EKeyCard") == 0 ||
+           std::strcmp(cls_u8, "ECutWireInteraction") == 0 ||
+           std::strcmp(cls_u8, "ERadio") == 0 ||
+           std::strcmp(cls_u8, "ESoundInteraction") == 0 ||
+           std::strcmp(cls_u8, "ESaveCheckPointVolume") == 0 ||
            std::strcmp(cls_u8, "ELambert") == 0 ||
            std::strcmp(cls_u8, "EAIZone") == 0 ||
            std::strcmp(cls_u8, "ENavMesh") == 0 ||
@@ -1861,6 +1868,10 @@ void* ScdaStaticLoadObject(void* cls, void* outer, const wchar_t* name, const wc
         return nullptr;
     }
     return g_orig_static_load_object(cls, outer, name, filename, flags, sandbox);
+}
+
+bool ScdaReadUObjNameA(const void* obj, char* out, size_t cap) {
+    return SafeReadUObjNameA(const_cast<void*>(obj), out, cap);
 }
 
 void InstallScdaHooks(uintptr_t exe_base, ScdaLogFn log_fn) {

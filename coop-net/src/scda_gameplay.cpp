@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <vector>
 
 namespace {
 
@@ -23,8 +24,15 @@ using GetOtherPlayerFn = void*(__thiscall*)(void* epc);
 using PlayAnimCoreFn = int(__thiscall*)(void* mesh_inst, int channel, uint32_t anim_fname, int* out_seq,
                                         int* out_flags, int arg5, int rate, int bLoop, int tween, int flags);
 using AppStrihashFn = uint32_t(__cdecl*)(const wchar_t* str);
+using InteractIsAvailableFn = int(__fastcall*)(void* self, void* edx);
+using InteractInitInteractFn = void(__fastcall*)(void* self, void* edx, void* instigator, uint8_t action_idx);
+using FindFieldFn = void*(__thiscall*)(void* obj, uint32_t fname, int bGlobal);
+using FindFunctionFn = void*(__thiscall*)(void* obj, uint32_t fname, int bGlobal);
+using ProcessEventFn = void(__thiscall*)(void* obj, void* ufunc, void* params, void* result);
 
 constexpr uintptr_t kRvaSetLocation = 0x90230u;
+constexpr uintptr_t kRvaInteractIsAvailable = 0x9D1D0u;
+constexpr uintptr_t kRvaInteractInitInteract = 0x9F3F0u;
 constexpr uintptr_t kRvaGetOtherPlayer = 0x1037C0u;
 constexpr uintptr_t kRvaGameEngineTick = 0x13DD30u;
 constexpr uintptr_t kRvaPlayAnimCore = 0x158010u;
@@ -33,6 +41,8 @@ constexpr uintptr_t kRvaCoopDispatchInitInteract = 0x302580u;
 constexpr uintptr_t kRvaENpcZoneGetDescription = 0x304170u;
 constexpr uintptr_t kRvaSpeechDispatcherTrigger = 0x30EE40u;
 constexpr uintptr_t kRvaAppStrihash = 0x3D4230u;
+constexpr uintptr_t kRvaFindField = 0x3D7B30u;
+constexpr uintptr_t kRvaFindFunction = 0x3D92D0u;
 constexpr uintptr_t kRvaFNameHash = 0xA09FB8u;
 
 constexpr float kB2BLimitSentinel = 404.25f;
@@ -44,6 +54,12 @@ CoopDispatchIsAvailableFn g_orig_coop_dispatch_is_available = nullptr;
 CoopDispatchInitInteractFn g_orig_coop_dispatch_init_interact = nullptr;
 ENpcZoneGetDescriptionFn g_orig_npc_zone_get_desc = nullptr;
 SpeechDispatcherTriggerFn g_orig_speech_trigger = nullptr;
+InteractIsAvailableFn g_orig_interact_is_available = nullptr;
+InteractInitInteractFn g_orig_interact_init_interact = nullptr;
+
+int g_uprop_offset_field = -1;
+std::vector<void*> g_used_scda_interactions;
+volatile LONG g_scda_keycards_collected = 0;
 
 volatile LONG g_interro_stage = 0;             // 0 = initial, 1 = solo refusal played, 2 = team interro played
 volatile LONG g_current_coop_is_b2b = 0;       // 1 while active dispatch is a B2B volume
@@ -650,6 +666,257 @@ void FindAutotestVolumes(void* glevel) {
     }
 }
 
+bool ReadObjClassNameA(const void* obj, char* out, size_t cap) {
+    if (!IsValidPtr(obj) || !out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    void* cls = nullptr;
+    __try {
+        cls = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + 0x24u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return IsValidPtr(cls) && ScdaReadUObjNameA(cls, out, cap);
+}
+
+bool IsInteractionUsed(const void* obj) {
+    for (const void* used : g_used_scda_interactions) {
+        if (used == obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MarkInteractionUsed(void* obj) {
+    if (IsValidPtr(obj) && !IsInteractionUsed(obj)) {
+        g_used_scda_interactions.push_back(obj);
+    }
+}
+
+void EnsureUPropertyOffsetField(void* sample_actor) {
+    if (g_uprop_offset_field >= 0 || !IsValidPtr(sample_actor) || g_exe_base == 0) {
+        return;
+    }
+    const uint32_t fn_loc = FindLoadedFName(L"Location");
+    const uint32_t fn_rot = FindLoadedFName(L"Rotation");
+    if (fn_loc == 0 || fn_rot == 0) {
+        return;
+    }
+    auto find_field = reinterpret_cast<FindFieldFn>(g_exe_base + kRvaFindField);
+    __try {
+        auto* p_loc = static_cast<const uint8_t*>(find_field(sample_actor, fn_loc, 0));
+        auto* p_rot = static_cast<const uint8_t*>(find_field(sample_actor, fn_rot, 0));
+        if (!IsValidPtr(p_loc) || !IsValidPtr(p_rot)) {
+            return;
+        }
+        for (int off = 0x34; off <= 0x60; off += 4) {
+            const uint32_t v_loc = *reinterpret_cast<const uint32_t*>(p_loc + off);
+            const uint32_t v_rot = *reinterpret_cast<const uint32_t*>(p_rot + off);
+            if (v_loc == 0xE8u && v_rot == 0xF4u) {
+                g_uprop_offset_field = off;
+                ScdaLogMsg("scda_uprop_offset_field=0x%X", off);
+                return;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void* GetObjectProperty(void* obj, const wchar_t* prop_name) {
+    if (!IsValidPtr(obj) || !prop_name || g_exe_base == 0) {
+        return nullptr;
+    }
+    EnsureUPropertyOffsetField(obj);
+    if (g_uprop_offset_field < 0) {
+        return nullptr;
+    }
+    const uint32_t fn = FindLoadedFName(prop_name);
+    if (fn == 0) {
+        return nullptr;
+    }
+    auto find_field = reinterpret_cast<FindFieldFn>(g_exe_base + kRvaFindField);
+    __try {
+        auto* prop = static_cast<const uint8_t*>(find_field(obj, fn, 0));
+        if (!IsValidPtr(prop)) {
+            return nullptr;
+        }
+        const uint32_t off = *reinterpret_cast<const uint32_t*>(prop + g_uprop_offset_field);
+        if (off < 0x28u || off > 0x1000u) {
+            return nullptr;
+        }
+        return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + off);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool CallActorTrigger(void* target, void* other, void* instigator) {
+    if (!IsValidPtr(target) || g_exe_base == 0) {
+        return false;
+    }
+    const uint32_t fn_name = FindLoadedFName(L"Trigger");
+    if (fn_name == 0) {
+        return false;
+    }
+    auto find_func = reinterpret_cast<FindFunctionFn>(g_exe_base + kRvaFindFunction);
+    __try {
+        void* ufunc = find_func(target, fn_name, 0);
+        if (!IsValidPtr(ufunc)) {
+            return false;
+        }
+        auto** vtbl = *reinterpret_cast<void***>(target);
+        if (!IsValidPtr(vtbl) || !IsValidPtr(vtbl[4])) {
+            return false;
+        }
+        struct TriggerParams {
+            void* other;
+            void* instigator;
+            uint32_t event_id;
+        } params{other, instigator, 0};
+        auto proc_event = reinterpret_cast<ProcessEventFn>(vtbl[4]);
+        proc_event(target, ufunc, &params, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool CallActorNoArgFunc(void* target, const wchar_t* func_name) {
+    if (!IsValidPtr(target) || !func_name || g_exe_base == 0) {
+        return false;
+    }
+    const uint32_t fn_name = FindLoadedFName(func_name);
+    if (fn_name == 0) {
+        return false;
+    }
+    auto find_func = reinterpret_cast<FindFunctionFn>(g_exe_base + kRvaFindFunction);
+    __try {
+        void* ufunc = find_func(target, fn_name, 0);
+        if (!IsValidPtr(ufunc)) {
+            return false;
+        }
+        auto** vtbl = *reinterpret_cast<void***>(target);
+        if (!IsValidPtr(vtbl) || !IsValidPtr(vtbl[4])) {
+            return false;
+        }
+        auto proc_event = reinterpret_cast<ProcessEventFn>(vtbl[4]);
+        proc_event(target, ufunc, nullptr, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int __fastcall Hook_InteractIsAvailable(void* self, void* edx) {
+    if (GetActiveScdaMap()[0] != L'\0' && IsValidPtr(self)) {
+        char cls_u8[96]{};
+        if (ReadObjClassNameA(self, cls_u8, sizeof(cls_u8))) {
+            if (std::strcmp(cls_u8, "ESaveCheckPointInteraction") == 0) {
+                return 0;
+            }
+            if (std::strcmp(cls_u8, "ECardReaderInteraction") == 0) {
+                if (IsInteractionUsed(self)) {
+                    return 0;
+                }
+                void* owner = GetObjectProperty(self, L"Owner");
+                if (!IsValidPtr(owner)) {
+                    owner = GetObjectProperty(self, L"MyCardReader");
+                }
+                if (IsValidPtr(owner) && IsInteractionUsed(owner)) {
+                    return 0;
+                }
+            } else if (std::strcmp(cls_u8, "ECutWireInteraction") == 0) {
+                if (IsInteractionUsed(self)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return g_orig_interact_is_available(self, edx);
+}
+
+void __fastcall Hook_InteractInitInteract(void* self, void* edx, void* instigator, uint8_t action_idx) {
+    if (GetActiveScdaMap()[0] != L'\0' && IsValidPtr(self)) {
+        char cls_u8[96]{};
+        if (ReadObjClassNameA(self, cls_u8, sizeof(cls_u8))) {
+            if (std::strcmp(cls_u8, "ESaveCheckPointInteraction") == 0) {
+                return;
+            }
+            void* pawn = nullptr;
+            if (IsValidPtr(instigator)) {
+                __try {
+                    pawn = *reinterpret_cast<void**>(static_cast<uint8_t*>(instigator) + 0x4A0u);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    pawn = nullptr;
+                }
+                if (!IsValidPtr(pawn)) {
+                    pawn = instigator;
+                }
+            }
+            if (std::strcmp(cls_u8, "ECardReaderInteraction") == 0) {
+                void* owner = GetObjectProperty(self, L"Owner");
+                if (!IsValidPtr(owner)) {
+                    owner = GetObjectProperty(self, L"MyCardReader");
+                }
+                ScdaLogMsg("scda_cardreader_interact self=0x%p owner=0x%p pawn=0x%p", self, owner, pawn);
+                if (IsValidPtr(owner)) {
+                    CallActorTrigger(owner, self, pawn);
+                    MarkInteractionUsed(owner);
+                }
+                MarkInteractionUsed(self);
+                __try {
+                    g_orig_interact_init_interact(self, edx, instigator, action_idx);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+                return;
+            }
+            if (std::strcmp(cls_u8, "ECutWireInteraction") == 0) {
+                MarkInteractionUsed(self);
+                void* cam = GetObjectProperty(self, L"CameraToDisable");
+                void* owner = GetObjectProperty(self, L"Owner");
+                ScdaLogMsg("scda_cutwire_interact self=0x%p cam=0x%p owner=0x%p", self, cam, owner);
+                if (IsValidPtr(cam)) {
+                    CallActorTrigger(cam, self, pawn);
+                    CallActorNoArgFunc(cam, L"TurnOff");
+                }
+                CallActorTrigger(self, self, pawn);
+                if (IsValidPtr(owner) && owner != self) {
+                    CallActorTrigger(owner, self, pawn);
+                }
+                __try {
+                    g_orig_interact_init_interact(self, edx, instigator, action_idx);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+                return;
+            }
+            if (std::strcmp(cls_u8, "ESoundInteraction") == 0) {
+                void* owner = GetObjectProperty(self, L"Owner");
+                ScdaLogMsg("scda_sound_interact self=0x%p owner=0x%p", self, owner);
+                if (IsValidPtr(owner)) {
+                    CallActorTrigger(owner, self, pawn);
+                }
+                __try {
+                    g_orig_interact_init_interact(self, edx, instigator, action_idx);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+                return;
+            }
+            if (std::strcmp(cls_u8, "EPickupInteraction") == 0) {
+                void* owner = GetObjectProperty(self, L"Owner");
+                char owner_cls[96]{};
+                if (ReadObjClassNameA(owner, owner_cls, sizeof(owner_cls)) &&
+                    std::strcmp(owner_cls, "EKeyCard") == 0) {
+                    const LONG total = InterlockedIncrement(&g_scda_keycards_collected);
+                    ScdaLogMsg("scda_keycard_pickup owner=0x%p total=%ld", owner, total);
+                }
+            }
+        }
+    }
+    g_orig_interact_init_interact(self, edx, instigator, action_idx);
+}
+
 void RunAutotestStep() {
     if (g_autotest_mode == 0 || !IsValidPtr(g_local_epc)) {
         return;
@@ -878,6 +1145,8 @@ int InstallScdaGameplayHooks(uintptr_t exe_base) {
     static const uint8_t exp_init[10] = {0x53, 0x8B, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x8B, 0xF1, 0x57};
     static const uint8_t exp_npc_desc[10] = {0xA0, 0x08, 0xF1, 0x22, 0x11, 0x83, 0xEC, 0x48, 0xA8, 0x01};
     static const uint8_t exp_speech[10] = {0x51, 0x55, 0x8B, 0xE9, 0x56, 0x8B, 0xB5, 0xB8, 0x02, 0x00};
+    static const uint8_t exp_interact_avail[12] = {0x83, 0xEC, 0x30, 0x56, 0x57, 0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x01, 0x6A};
+    static const uint8_t exp_interact_init[12] = {0x53, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10, 0x6A, 0x00, 0x8D, 0x44, 0x24};
 
     int ok = 0;
     if (InstallGameplayHook("GameEngineTick", kRvaGameEngineTick, exp_tick, sizeof(exp_tick),
@@ -905,12 +1174,24 @@ int InstallScdaGameplayHooks(uintptr_t exe_base) {
                             reinterpret_cast<void**>(&g_orig_speech_trigger))) {
         ++ok;
     }
+    if (InstallGameplayHook("InteractIsAvailable", kRvaInteractIsAvailable, exp_interact_avail,
+                            sizeof(exp_interact_avail), reinterpret_cast<void*>(&Hook_InteractIsAvailable),
+                            reinterpret_cast<void**>(&g_orig_interact_is_available))) {
+        ++ok;
+    }
+    if (InstallGameplayHook("InteractInitInteract", kRvaInteractInitInteract, exp_interact_init,
+                            sizeof(exp_interact_init), reinterpret_cast<void*>(&Hook_InteractInitInteract),
+                            reinterpret_cast<void**>(&g_orig_interact_init_interact))) {
+        ++ok;
+    }
     return ok;
 }
 
 void OnScdaMapLoaded(const wchar_t* map_name) {
     InterlockedExchange(&g_interro_stage, 0);
     InterlockedExchange(&g_dual_interro_prompt_active, 0);
+    InterlockedExchange(&g_scda_keycards_collected, 0);
+    g_used_scda_interactions.clear();
     ResetB2BState();
     g_local_epc = nullptr;
     g_local_disp = nullptr;
