@@ -1344,6 +1344,12 @@ def serialize_pkg(pkg, pkg_renames, class_remap=None, havok_payload=None, force_
                     if dst_p.lower() != cur_out_nm:
                         im["out"] = _ensure_import(pkg, "Core", "Package", 0, dst_p)
                     break
+        if class_remap:
+            cp_low = pkg.name_str(im["cp"]).lower()
+            if (cp_low, cc_low) in class_remap:
+                dst_p, dst_c = class_remap[(cp_low, cc_low)]
+                im["cp"] = pkg.ensure_name(dst_p, pkg.names[im["cp"]][1])
+                im["cc"] = pkg.ensure_name(dst_c, pkg.names[im["cc"]][1])
 
     if havok_payload is not None:
         for e in pkg.exps:
@@ -2370,14 +2376,9 @@ def convert_map(map_name, out_name, stage=False, stage_dir=None):
                 with open(retail.umd_path, "rb") as uf:
                     uf.seek(off_u)
                     pk_ct_npc = PackageData(raw=uf.read(sz_u))
-                ct_want = {
-                    "genericset", "experienced", "inexperienced", "civilian",
-                    "dooranims", "flashlightanims", "kpadanims", "switchanims",
-                    "butnanims", "radianims", "srchanims",
-                }
                 for ce in pk_ct_npc.exps:
                     if ce["data"] and pk_ct_npc.exp_cls_name(ce) == "MeshAnimation":
-                        if pk_ct_npc.name_str(ce["nm"]).lower() in ct_want:
+                        if not pk_ct_npc.name_str(ce["nm"]).lower().startswith("npc_lc"):
                             extra_ct.append((pk_ct_npc, ce))
             ma_exps = [e for e in pk.exps if e["data"] and pk.exp_cls_name(e) == "MeshAnimation"]
             prio = {"npc_base_anims": 0, "npc_base2h_anims": 1, "npc_combat1h_anims": 2, "npc_combat2h_anims": 3}
