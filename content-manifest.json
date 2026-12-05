@@ -6,9 +6,9 @@
       "version": "1.0.0",
       "description": "All 14 ported Splinter Cell: Double Agent Xbox co-op missions (Iceland, Prison, Kinshasa) with DareAudio SFX/dialogue banks, loading screens, and localization.",
       "credits": "SCDA assets ported using SCDA-XBERecomp by TGP482 (https://github.com/TGP482/SCDA-XBERecomp)",
-      "size_mb": 768,
+      "size_mb": 778,
       "download_url": "https://scct-revival-directory.echelonre.workers.dev/v2/content/scda-coop-maps",
-      "sha256": "643a540f42be885d4ca10570a3c2d64a716a911f734051d6268b7334ae95835d",
+      "sha256": "e3e931c25e3086439bfbf37d0daf70d66b113a0b815f489f2763564e5dbedcbc",
       "check_files": [
         "Data/Maps/scda_ice_a.scl",
         "Data/Maps/scda_ice_b.scl",

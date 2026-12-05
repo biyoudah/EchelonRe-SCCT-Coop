@@ -81,7 +81,7 @@ COMMON_EXE_CANDIDATES = [
 ROOM_CODE_RE = re.compile(r"^SCCT-[A-Z0-9]{6}$")
 SESSION_TTL_DAYS = 7
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-APP_VERSION = "2.2.7"
+APP_VERSION = "2.2.8"
 UPDATE_FEED_URL = os.environ.get(
     "SCCT_UPDATE_URL",
     "https://github.com/biyoudah/EchelonRe-SCCT-Coop/releases/latest/download",
@@ -125,9 +125,9 @@ DEFAULT_CONTENT_CATALOG = [
         "version": "1.0.0",
         "description": "All 14 ported Splinter Cell: Double Agent Xbox co-op missions (Iceland, Prison, Kinshasa) with DareAudio SFX/dialogue banks, loading screens, and localization.",
         "credits": "SCDA assets ported using SCDA-XBERecomp by TGP482 (https://github.com/TGP482/SCDA-XBERecomp)",
-        "size_mb": 768,
+        "size_mb": 778,
         "download_url": "https://scct-revival-directory.echelonre.workers.dev/v2/content/scda-coop-maps",
-        "sha256": "643a540f42be885d4ca10570a3c2d64a716a911f734051d6268b7334ae95835d",
+        "sha256": "e3e931c25e3086439bfbf37d0daf70d66b113a0b815f489f2763564e5dbedcbc",
         "check_files": [f"Data/Maps/{m}.scl" for m in SCDA_ORDERED_MAPS] + [
             "Data/Sounds/SCDA_MAPS.SM0",
             "System/Localization/scda_override.int",

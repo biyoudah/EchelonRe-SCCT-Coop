@@ -895,6 +895,7 @@ void* __cdecl Hook_StaticLoadObject(void* cls, void* outer, const wchar_t* name,
         } else {
             static const wchar_t* const kDynPrefixes[] = {
                 L"Ingredients_obj.",
+                L"Ingredients_tex.",
                 L"gameobjects_obj.",
                 L"x03_coop_kin_ingredients_skel.",
             };

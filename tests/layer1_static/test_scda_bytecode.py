@@ -34,7 +34,7 @@ def test_scda_classes_native_flags_and_bytecode_refs():
             )
 
     # 2. Check EX_StringConst / DynamicLoadObject <Pkg>.<Obj> refs against RetailIndex + scda_hooks.cpp prefixes
-    hooks_txt = open(HOOKS_CPP, "r", encoding="utf-8").read()
+    hooks_txt_low = open(HOOKS_CPP, "r", encoding="utf-8").read().lower()
     retail = cp.RetailIndex()
     pat = re.compile(rb"([A-Za-z0-9_]+)\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?)")
 
@@ -49,8 +49,8 @@ def test_scda_classes_native_flags_and_bytecode_refs():
                 _, exps = retail.get_exports(pkg_name.lower())
                 if obj_name.lower() in exps or obj_name.split(".")[-1].lower() in exps:
                     continue
-            # Must be explicitly handled in scda_hooks.cpp
-            handled_prefix = f'{pkg_name}.' in hooks_txt or full in hooks_txt
+            # Must be explicitly handled in scda_hooks.cpp (_wcsnicmp is case-insensitive)
+            handled_prefix = f"{pkg_name.lower()}." in hooks_txt_low or full.lower() in hooks_txt_low
             assert handled_prefix, (
                 f"SCDA_Classes.u {pk.ref_path(e['out'])}.{pk.name_str(e['nm'])} references '{full}' "
                 "which is not in retail CT and not handled in scda_hooks.cpp"

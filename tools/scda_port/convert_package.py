@@ -231,16 +231,16 @@ class RetailIndex:
             self.umd_entries[os.path.basename(nm).lower()] = (nm, off, sz, fl)
 
         self.disk_pkgs = {}
-        for root, _, files in os.walk(base):
-            rel = os.path.relpath(root, base).lower()
-            if rel.startswith("scda_coop_maps") or ".git" in rel or rel.startswith("versus"):
+        for sub_dir, exts in (("System", (".u",)), (os.path.join("Data", "Maps"), (".scl",))):
+            dpath = os.path.join(base, sub_dir)
+            if not os.path.isdir(dpath):
                 continue
-            for fn in files:
+            for fn in os.listdir(dpath):
                 low = fn.lower()
-                if low.startswith("scda_"):
+                if low.startswith("scda_") or low == "scda_classes.u":
                     continue
-                if low.endswith((".u", ".utx", ".usx", ".ukx", ".uax", ".scl")):
-                    self.disk_pkgs[low] = os.path.join(root, fn)
+                if low.endswith(exts):
+                    self.disk_pkgs[low] = os.path.join(dpath, fn)
 
         self._cache = {}
 
@@ -1856,6 +1856,11 @@ def patch_scda_level_actors(pk, parsed_pkgs):
                     prefix += rp.write_ci(pk.ensure_name(col_nm, 0x00070010)) + b"\x01\x03"
             if "objectname" not in existing:
                 prefix += rp.write_ci(pk.ensure_name("ObjectName", 0x00070010)) + b"\x5d\x09\x08KeyCard\x00"
+            if "staticmesh" not in existing and "ingredients_obj" in parsed_pkgs:
+                ing_pkg = _ensure_import(pk, "Core", "Package", 0, "ingredients_obj")
+                cr_grp = _ensure_import(pk, "Core", "Package", ing_pkg, "cardreader")
+                kc_mesh = _ensure_import(pk, "Engine", "StaticMesh", cr_grp, "keycard")
+                prefix += _encode_obj_prop(pk.ensure_name("StaticMesh", 0x00070010), kc_mesh)
             if prefix:
                 keycard_fixed += 1
         elif cls_low == "ecardreader":
@@ -2343,7 +2348,21 @@ def convert_map(map_name, out_name, stage=False, stage_dir=None):
                     continue
                 ct_ext = retail.has_retail_pkg(dep)
                 has_nonempty = any(e["ssz"] > 0 for e in parsed_pkgs[dep][2].exps)
-                if ct_ext is None or missing_counts.get(dep, 0) > 0 or (dep in missing_counts and has_nonempty and dep in ("esam", "npc", "coopanims", "ingredients_obj", "gameobjects_obj", "sfx_tex", "scx_mus_common")):
+                if ct_ext is None or missing_counts.get(dep, 0) > 0 or (
+                    dep in missing_counts
+                    and has_nonempty
+                    and dep in (
+                        "esam",
+                        "npc",
+                        "coopanims",
+                        "ingredients_obj",
+                        "ingredients_tex",
+                        "gameobjects_obj",
+                        "gameobjects_tex",
+                        "sfx_tex",
+                        "scx_mus_common",
+                    )
+                ):
                     needs_scda.add(dep)
                     changed = True
 
